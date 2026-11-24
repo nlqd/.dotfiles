@@ -5,39 +5,39 @@ WEEKDAY='\033[0;34m'  # Blue for weekdays (Mon-Fri)
 WEEKEND='\033[0;31m'  # Red for weekends (Sat-Sun)
 RESET='\033[0m'
 
-ncal_output=$(ncal -M -y "$@")
-
-# Highlight today only when viewing the current year
-highlight_today=false
-current_year=$(date +%Y)
-first_line=$(head -1 <<< "$ncal_output")
-if [[ "$first_line" == *"$current_year"* ]]; then
-  highlight_today=true
-  today_day=$(date +%-d)
-  today_month=$(date +%-m)
-  today_dow=$(date +%u)  # 1=Mon .. 7=Sun, matches ncal row order
-  target_block=$(( (today_month - 1) / 4 ))
-  month_in_block=$(( (today_month - 1) % 4 ))
-  hl_on=$(printf '\033[7m')
-  hl_off=$(printf '\033[27m')
+# No args: rolling window (last month + 10 ahead) so late in the year the next one shows.
+# With args (e.g. `ccal 2027`): the classic full-year view.
+if [[ $# -eq 0 ]]; then
+  ncal_output=$(ncal -M -B 1 -A 10)
+  header_lines=0
+  today_label=$(date '+%B %Y')
+else
+  ncal_output=$(ncal -M -y "$@")
+  header_lines=1
+  today_label=""
+  [[ "$(head -1 <<< "$ncal_output")" == *"$(date +%Y)"* ]] && today_label=$(date +%B)
 fi
 
+today_day=$(date +%-d)
+today_dow=$(date +%u)  # 1=Mon .. 7=Sun, matches ncal row order
+hl_on=$(printf '\033[7m')
+hl_off=$(printf '\033[27m')
+
 line_num=0
-current_block=-1
 month_col_start=-1
 month_col_end=-1
 
-# ncal -y structure: line 1 = year, then 3 blocks of (1 month header + 7 day rows + 1 blank)
+# Layout: optional year line, then blocks of (1 month header + 7 day rows + 1 blank)
 # Day rows 1-5 = Mon-Fri, rows 6-7 = Sat-Sun, row 8 = blank separator
 while IFS= read -r line; do
   line_num=$((line_num + 1))
 
-  if [[ $line_num -eq 1 ]]; then
+  if [[ $line_num -le $header_lines ]]; then
     echo "$line"
     continue
   fi
 
-  block_row=$(( (line_num - 2) % 9 ))
+  block_row=$(( (line_num - header_lines - 1) % 9 ))
 
   if [[ $block_row -eq 8 ]]; then
     echo "$line"
@@ -45,10 +45,11 @@ while IFS= read -r line; do
   fi
 
   if [[ $block_row -eq 0 ]]; then
-    current_block=$(( (line_num - 2) / 9 ))
-
-    if $highlight_today && [[ $current_block -eq $target_block ]]; then
+    month_col_start=-1
+    if [[ -n "$today_label" && "$line" == *"$today_label"* ]]; then
+      before_label="${line%%"$today_label"*}"
       col_width=$(( ${#line} / 4 ))
+      month_in_block=$(( ${#before_label} / col_width ))
       month_col_start=$(( month_in_block * col_width ))
       if [[ $month_in_block -eq 3 ]]; then
         month_col_end=${#line}
@@ -61,7 +62,7 @@ while IFS= read -r line; do
     continue
   fi
 
-  if $highlight_today && [[ $current_block -eq $target_block ]] && [[ $block_row -eq $today_dow ]] && [[ $month_col_start -ge 0 ]]; then
+  if [[ $block_row -eq $today_dow ]] && [[ $month_col_start -ge 0 ]]; then
     prefix="${line:0:$month_col_start}"
     portion="${line:$month_col_start:$((month_col_end - month_col_start))}"
     suffix="${line:$month_col_end}"
