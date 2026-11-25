@@ -111,9 +111,14 @@ def button(action: str, label: str, **fields: str) -> str:
     return f'<form method="post" action="{e(action)}">{hidden}<button>{e(label)}</button></form>'
 
 
-def item_list(items: list[tuple[int, str, int, str | None, str]]) -> str:
+def from_feed(feed_url: str | None) -> str:
+    """An item remembers the list it was opened from, so its Next link stays in that list."""
+    return f"?feed={quote(feed_url, safe='')}" if feed_url else ""
+
+
+def item_list(items: list[tuple[int, str, int, str | None, str]], from_list: str | None = None) -> str:
     rows = "".join(
-        f'<li><a href="/item/{rowid}">{e(title or "(untitled)")}</a><br><small>{e(feed_name(feed, url))} · {when(date)}</small></li>'
+        f'<li><a href="/item/{rowid}{from_feed(from_list)}">{e(title or "(untitled)")}</a><br><small>{e(feed_name(feed, url))} · {when(date)}</small></li>'
         for rowid, title, date, feed, url in items
     )
     return f"<ul>{rows}</ul>" if rows else "<p>Nothing unread.</p>"
@@ -140,7 +145,7 @@ def unread_page(items: list[tuple[int, str, int, str | None, str]]) -> str:
 
 def feed_page(url: str, title: str | None, items: list[tuple[int, str, int, str | None, str]]) -> str:
     name = feed_name(title, url)
-    return page(name, f"<h1>{e(name)}</h1>{button('/feed/read', 'Mark feed read', url=url)}{item_list(items)}")
+    return page(name, f"<h1>{e(name)}</h1>{button('/feed/read', 'Mark feed read', url=url)}{item_list(items, url)}")
 
 
 # Feed HTML is untrusted and was written for another site's stylesheet: its classes would pick up
@@ -224,13 +229,14 @@ def content_html(text: str, kind: str) -> str:
     return "".join(f"<p>{e(part).strip()}</p>" for part in re.split(r"\n\s*\n", text) if part.strip())
 
 
-def item_page(rowid: int, title: str, link: str | None, date: int, feed: str | None, url: str, content: str | None) -> str:
+def item_page(rowid: int, title: str, link: str | None, date: int, feed: str | None, url: str, content: str | None, next_href: str | None) -> str:
     original = f' · <a href="{e(link)}">original</a>' if link and link.startswith(("https://", "http://")) else ""
+    onward = f'<p><a href="{e(next_href)}" rel="next">Next</a></p>' if next_href else "<p>All read.</p>"
     return page(
         title or "(untitled)",
         f"<article><h2>{e(title or '(untitled)')}</h2>"
         f"<p><small>{e(feed_name(feed, url))} · {when(date)}{original}</small></p>"
-        f"{content_html(*largest_text(content))}</article>{button(f'/item/{rowid}/unread', 'Keep unread')}",
+        f"{content_html(*largest_text(content))}</article>{onward}{button(f'/item/{rowid}/unread', 'Keep unread')}",
     )
 
 
@@ -319,7 +325,11 @@ class Reader:
         listed = self.feeds()
         return feed_page(url, listed.get(url) or (row[0] if row else None), self.named(items, listed))
 
-    def item(self, rowid: int) -> str | None:
+    def item(self, rowid: int, from_list: str | None = None) -> str | None:
+        """Shows an item and marks it read. Next is the following unread item in the list it came from
+        (one feed, or all unread), wrapping to the top once the bottom is reached."""
+        listed = self.feeds()
+        only, params = (" AND i.feed_url = ?", (from_list,)) if from_list else self.listed(listed)
         with self.connect() as con:
             row = con.execute(
                 "SELECT i.title, i.link, i.publication_date, f.title, i.feed_url, i.content FROM items i"
@@ -328,8 +338,15 @@ class Reader:
             if row is None:
                 return None
             con.execute("UPDATE items SET unread = 0 WHERE rowid = ?", (rowid,))
+            order = [r for (r,) in con.execute(
+                f"SELECT i.rowid FROM items i WHERE (i.unread = 1 OR i.rowid = ?){only} ORDER BY {NEWEST}, i.rowid LIMIT ?",
+                (rowid, *params, LIMIT),
+            )]
+        here = order.index(rowid) if rowid in order else 0
+        onward = [r for r in order[here + 1:] + order[:here] if r != rowid]
+        next_href = f"/item/{onward[0]}{from_feed(from_list)}" if onward else None
         title, link, date, feed, url, content = row
-        return item_page(rowid, title, link, date, self.feeds().get(url) or feed, url, content)
+        return item_page(rowid, title, link, date, listed.get(url) or feed, url, content, next_href)
 
     @staticmethod
     def named(items: list[Any], names: dict[str, str]) -> list[Any]:
@@ -425,7 +442,8 @@ def make_handler(reader: Reader) -> type[BaseHTTPRequestHandler]:
                 url = parse_qs(parts.query).get("url", [""])[0]
                 return self.respond(lambda: reader.feed(url))
             if match := re.fullmatch(r"/item/(\d+)", parts.path):
-                return self.respond(lambda: reader.item(int(match[1])))
+                feed = parse_qs(parts.query).get("feed", [""])[0] or None
+                return self.respond(lambda: reader.item(int(match[1]), feed))
             self.send(404, page("Not found", "<p>Not found.</p>"))
 
         def do_POST(self) -> None:

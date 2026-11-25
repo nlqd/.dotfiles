@@ -202,6 +202,27 @@ class Server(unittest.TestCase):
         self.get(f"/item/{self.rowid('1')}")
         self.assertEqual(self.unread("1"), 0)
 
+    def test_an_item_from_all_unread_links_to_the_next_unread_below_it(self) -> None:
+        _, body, _ = self.get(f"/item/{self.rowid('2')}")
+        self.assertIn(f'<a href="/item/{self.rowid('1')}" rel="next">Next</a>', body)
+
+    def test_an_item_from_a_feed_links_to_the_next_unread_in_that_feed(self) -> None:
+        feed = "?feed=https%3A%2F%2Fa.example%2Ffeed"
+        _, listing, _ = self.get("/feed" + feed.replace("?feed=", "?url="))
+        self.assertIn(f'href="/item/{self.rowid('2')}{feed}"', listing)
+        _, body, _ = self.get(f"/item/{self.rowid('2')}{feed}")
+        self.assertIn(f'<a href="/item/{self.rowid('1')}{feed}" rel="next">Next</a>', body)
+
+    def test_from_the_last_item_next_goes_back_up_to_what_is_still_unread(self) -> None:
+        _, body, _ = self.get(f"/item/{self.rowid('1')}")
+        self.assertIn(f'<a href="/item/{self.rowid('2')}" rel="next">Next</a>', body)
+
+    def test_when_nothing_is_left_unread_there_is_no_next(self) -> None:
+        self.get(f"/item/{self.rowid('2')}")
+        _, body, _ = self.get(f"/item/{self.rowid('1')}")
+        self.assertNotIn('rel="next"', body)
+        self.assertIn("All read", body)
+
     def test_pages_forbid_scripts(self) -> None:
         _, _, headers = self.get(f"/item/{self.rowid('1')}")
         csp = headers["Content-Security-Policy"]
