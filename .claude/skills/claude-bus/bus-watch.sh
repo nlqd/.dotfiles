@@ -9,7 +9,7 @@ ME="${1:?usage: bus-watch.sh <me>}"
 BUS="${CLAUDE_BUS_ROOT:-$HOME/.cache/claude-bus}"
 INBOX="$BUS/inbox/$ME"
 QUIET="$BUS/quiet-senders/$ME"
-GRACE=${BUS_WATCH_GRACE:-10}
+GRACE=${BUS_WATCH_GRACE:-60}
 # Repeat the line while the same backlog stays undrained (kaizen 10-29 F1: mgr missed the single line 3 times).
 REMIND=${BUS_WATCH_REMIND:-180}
 [[ "$REMIND" =~ ^[0-9]+$ ]] && [ "$REMIND" -ge 3 ] || REMIND=180
@@ -48,6 +48,9 @@ while true; do
     pending="$(real_msgs)"
     if [ -n "$pending" ]; then
       echo "bus: $(summary "$pending") waiting - drain $ME"
+      # BUS_WATCH_ONCE=1: exit on the first line, for a background Bash run. A background command wakes the agent only
+      # when it exits, and it has no 30-min expiry, so an idle or parked lane takes no re-arm turns (A7539, trail audit 11-07 T2).
+      [ "${BUS_WATCH_ONCE:-}" = 1 ] && exit 0
       # Wait for THESE messages to go, not for an empty inbox: mail that lands while the agent drains must wake it
       # again (10-28: a message 2.4 s after a drain kept the inbox non-empty through every 3 s poll, 5 min silent).
       waited=0

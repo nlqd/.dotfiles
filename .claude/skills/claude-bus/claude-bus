@@ -1113,6 +1113,10 @@ cmd_monitor_tick() {
       # own and is never stored, so a hostile record cannot smuggle keystrokes either;
       # the worst it can buy is this fixed line typed into a pane it named. Bounded, or
       # a wedged tmux would silently starve every other watch this monitor holds.
+      # NOTE (expect review 11-20): this path types blind and logs "nudge" on tmux's exit code, not on delivery. A
+      # pane in Claude Code's vim NORMAL mode runs the leading keys as commands ('b' word back, 'u' undo, 's' enters
+      # insert). No watch record has nudge:true and no wake.log exists, so it has never fired. TODO before enabling:
+      # reuse cuo/tmux-type.py's read-back (the native $CLAUDE_CODE_MESSAGING_SOCKET does not reach dbox lanes (private cc-socks per PID namespace)).
       wmsg="bus wake: undrained mail — run: claude-bus drain $target"
       if timeout "$wto" tmux -S "$wsock" send-keys -t "$wpane" -l "$wmsg" >/dev/null 2>&1 \
         && timeout "$wto" tmux -S "$wsock" send-keys -t "$wpane" Enter >/dev/null 2>&1; then
