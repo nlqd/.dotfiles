@@ -304,7 +304,9 @@ tmh_gather_view() {
 tmh_apply_layout() {
   local win=$1 layout=$2 i
   local -a want cur
-  mapfile -t want < <(grep -oE '[0-9]+x[0-9]+,[0-9]+,[0-9]+,[0-9]+' <<<"${layout}" | awk -F, '{print "%"$NF}' || true)
+  # tmux 3.8 layouts are JSON with "I":"%N" per pane; older ones end each pane cell in ,N
+  mapfile -t want < <(grep -oE '"I":"%[0-9]+"|[0-9]+x[0-9]+,[0-9]+,[0-9]+,[0-9]+' <<<"${layout}" \
+    | sed -E 's/^"I":"(%[0-9]+)"$/\1/; s/^[0-9]+x[0-9]+,[0-9]+,[0-9]+,([0-9]+)$/%\1/' || true)
   for ((i = 0; i < ${#want[@]}; i++)); do
     mapfile -t cur < <(tmux list-panes -t "${win}" -F '#{pane_id}' 2>/dev/null || true)
     [[ ${cur[i]:-} == "${want[i]}" ]] && continue
