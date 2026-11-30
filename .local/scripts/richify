@@ -1,341 +1,96 @@
-#!/usr/bin/env python3
-"""Streaming Markdown highlighter for terminal output.
+#!/usr/bin/env perl
+# Streaming Markdown highlighter, a port of richify.py. Works one character at a
+# time, so tokens split across chunk boundaries still highlight.
+use strict; use warnings;
+use Encode ();
+binmode STDIN; binmode STDOUT, ":utf8";
+$| = 1; $/ = \1;    # unbuffered out, one byte per read
 
-Reads Markdown from stdin and emits ANSI-colored output to stdout. Designed
-to handle character-level streaming where chunk boundaries may split tokens.
+my ($RESET, $HEADR, $FENCE, $CODE, $ICOD, $THINK, $BOLD, $ITAL) = map {"\e[${_}m"} 0, 96, 33, 92, 95, 90, 1, 3;
+my ($fence, $in_think, $line, $mode) = ('', 0, '', '');    # fence: opening run; mode: '' undecided, n h f
+my ($icode, $bold, $ital, $tag, $pend, $pleft, $prev) = (0, '', '', '', '', '', '');
 
-Recognized features: fenced code blocks (``` / ~~~), ATX headings (# .. ######),
-inline code (`x`), bold (**x**/__x__), italic (*x*/_x_), and <think>...</think> blocks.
-"""
+# ---- line start: buffer chars until we know heading / fence / normal --------
+sub process {
+    my ($ch) = @_;
+    return end_line(1) if $ch eq "\n";
+    return inline($ch) if $in_think || $mode eq 'n';
+    $line .= $ch;    # heading and fence-open lines keep $line too, to measure the fence run
+    return print $ch if $mode;
+    return if $fence ne '' || $line =~ /^(#{1,6}|`{1,2}|~{1,2})$/;    # fence body, or still ambiguous
+    $mode = $line =~ /^#+ / ? 'h' : $line =~ /^(```|~~~)$/ ? 'f' : 'n';
+    if ($mode eq 'n') { inline($_) for split //, $line } else { print $mode eq 'h' ? $HEADR : $FENCE, $line }
+}
 
-import codecs
-import os
-import sys
+# ---- line end: fence bodies, closing styles, entering a fence ----------------
+sub end_line {
+    my ($nl) = @_;
+    print $tag, $pend;    # both empty inside a fence
+    if ($fence ne '') {
+        my $closes = $line =~ /^((.)\2*)\s*$/ && index($1, $fence) == 0;
+        print $closes ? $FENCE : $CODE, $line, $RESET;
+        $fence = '' if $closes;
+    } elsif (!$in_think) {    # <think> keeps its color and open styles across lines
+        close_styles();
+        print $line unless $mode;
+        print $RESET if $mode =~ /[hf]/;
+        ($fence) = $line =~ /^(`+|~+)/ if $mode eq 'f';
+    }
+    ($line, $tag, $pend, $mode, $prev) = ('', '', '', '', '');
+    print "\n" if $nl;
+}
 
-ESC = "\033["
-RESET, HEADR, FENCE, CODE, ICOD, THINK, BOLD, ITAL = (
-    f"{ESC}0m", f"{ESC}96m", f"{ESC}33m", f"{ESC}92m",
-    f"{ESC}95m", f"{ESC}90m", f"{ESC}1m", f"{ESC}3m",
-)
+sub close_styles { print $RESET if $icode || $bold || $ital; ($icode, $bold, $ital) = (0, '', '') }
 
-OPEN_THINK, CLOSE_THINK = "<think>", "</think>"
+# ---- inline: `code`, <think> tags, * and _ emphasis --------------------------
+sub inline {
+    my ($ch) = @_;
+    (my $left, $prev) = ($prev, $ch);
+    if ($icode) { print $ch; ($icode = 0, print $RESET) if $ch eq '`'; return }
+    if ($tag ne '' || $ch eq '<') {
+        (my $c, $tag) = ($tag . $ch, '');
+        if ($c eq '<think>') { print $RESET if $bold || $ital; print $THINK, $c; return $in_think = 1 }
+        if ($c eq '</think>') { print $c, $RESET, $bold ? $BOLD : '', $ital ? $ITAL : ''; return $in_think = 0 }
+        return $tag = $c if index('<think>', $c) == 0 || index('</think>', $c) == 0;
+        print substr $c, 0, -1;
+        return $tag = '<' if $ch eq '<';
+    }
+    return print $ch if $in_think;
+    if ($pend eq $ch) { $pend = ''; return toggle(\$bold, $ch, $ch x 2, $BOLD, $bold, '') }
+    if ($pend ne '') { toggle(\$ital, $pend, $pend, $ITAL, $bold || $ital, $ch); $pend = '' }
+    return ($pend, $pleft) = ($ch, $left) if $ch eq '*' || $ch eq '_';    # hold one marker: ** is bold, * is italic
+    if ($ch eq '`') { print $ICOD, '`'; return $icode = 1 }
+    print $ch;
+}
 
-LINE_NORMAL, LINE_HEADING, LINE_FENCE_OPEN = "normal", "heading", "fence_open"
+# Closing is checked first, so a style never gets stuck on. Opening is blocked by another open
+# style, and only '_' is boundary-gated, so snake_case and __dunder__ stay plain.
+sub toggle {
+    my ($style, $m, $text, $color, $blocked, $next) = @_;
+    if    ($$style eq $m) { print $text, $RESET; $$style = '' }
+    elsif ($blocked || ($m eq '_' && ($next =~ /\s/ || $pleft =~ /\w/))) { print $text }
+    else  { print $color, $text; $$style = $m }
+}
 
-
-# Pure functional core (no I/O, no mutation) — the Highlighter class below
-# is the imperative shell that feeds it accumulated line-prefix chars.
-
-
-def _leading_run(chars, ch):
-    return len(chars) - len("".join(chars).lstrip(ch))
-
-
-def classify_line(chars):
-    """Decide a line's mode from its chars so far; None means not yet decidable."""
-    c0 = chars[0]
-    if c0 == "#":
-        i = _leading_run(chars, "#")
-        if i > 6:
-            return LINE_NORMAL, None
-        if i == len(chars):
-            return None
-        return (LINE_HEADING if chars[i] == " " else LINE_NORMAL), None
-    if c0 in ("`", "~"):
-        i = _leading_run(chars, c0)
-        if i >= 3:
-            return LINE_FENCE_OPEN, (c0, i)
-        if i == len(chars):
-            return None
-        return LINE_NORMAL, None
-    return LINE_NORMAL, None
-
-
-def is_fence_close(line, fence_char, fence_len):
-    stripped = line.rstrip()
-    return set(stripped) == {fence_char} and len(stripped) >= fence_len
-
-
-def _is_word(ch):
-    return ch is not None and (ch.isalnum() or ch == "_")
-
-
-def _word_boundary_ok(marker, left, next_ch=None):
-    # Only '_' is boundary-gated (avoids snake_case/dunder false triggers).
-    # next_ch is omitted for bold opens, which have no lookahead available.
-    if marker != "_":
-        return True
-    if next_ch is not None and next_ch.isspace():
-        return False
-    return not _is_word(left)
-
-
-class Highlighter:
-    def __init__(self, out=None):
-        self.out = out if out is not None else sys.stdout
-
-        self.in_fence = self.fence_run_open = self.in_think = False
-        self.fence_char, self.fence_len = None, 0
-
-        self.line_chars = []
-        self.line_decided = False
-        self.line_mode = LINE_NORMAL
-
-        self.in_inline_code = False
-        self.bold_marker = self.italic_marker = self.pending = self.prev_ch = None
-        self.tag_buf = ""
-
-    # ---------------------------------------------------------------- API
-    def feed(self, text):
-        if not text:
-            return
-        for ch in text:
-            self._process(ch)
-
-    def flush(self):
-        if self.line_chars or self.tag_buf or self.pending:
-            self._end_line(emit_newline=False)
-        else:
-            self._close_inline_styles()
-        if self.in_think:
-            self._w(RESET)
-            self.in_think = False
-        try:
-            self.out.flush()
-        except Exception:
-            pass
-
-    # ----------------------------------------------------------- internals
-    def _w(self, s):
-        self.out.write(s)
-
-    def _process(self, ch):
-        if ch == "\n":
-            self._end_line()
-            return
-
-        if self.in_fence:
-            self.line_chars.append(ch)
-            return
-
-        if self.in_think:
-            self._inline(ch)
-            return
-
-        if not self.line_decided:
-            self.line_chars.append(ch)
-            self._try_classify_line()
-            if self.line_decided:
-                buf, self.line_chars = "".join(self.line_chars), []
-                self._begin_decided_line(buf)
-            return
-
-        if self.line_mode == LINE_NORMAL:
-            self._inline(ch)
-            return
-
-        if self.line_mode == LINE_FENCE_OPEN and self.fence_run_open:
-            if ch == self.fence_char:
-                self.fence_len += 1
-            else:
-                self.fence_run_open = False
-        self._w(ch)
-
-    # ------------------------------------------------- line classification
-    def _try_classify_line(self):
-        result = classify_line(self.line_chars)
-        if result is None:
-            return
-        mode, fence_info = result
-        if fence_info:
-            self.fence_char, self.fence_len = fence_info
-        self._decide(mode)
-
-    def _decide(self, mode):
-        self.line_mode = mode
-        self.line_decided = True
-
-    def _begin_decided_line(self, buf):
-        if self.line_mode == LINE_HEADING:
-            self._w(HEADR + buf)
-        elif self.line_mode == LINE_FENCE_OPEN:
-            self.fence_run_open = len(buf) == self.fence_len
-            self._w(FENCE + buf)
-        else:
-            for c in buf:
-                self._inline(c)
-
-    # -------------------------------------------------------- end of line
-    def _end_line(self, emit_newline=True):
-        if self.in_fence:
-            line, self.line_chars = "".join(self.line_chars), []
-            if is_fence_close(line, self.fence_char, self.fence_len):
-                self._w(FENCE + line + RESET)
-                self.in_fence = False
-            else:
-                self._w(CODE + line + RESET)
-            if emit_newline:
-                self._w("\n")
-            return
-
-        self._flush_pending_literals()
-
-        # <think> spans newlines: preserve bold_marker/italic_marker and the
-        # THINK color across the boundary so they restore on </think>.
-        if not self.in_think:
-            self._close_inline_styles()
-            if not self.line_decided:
-                self._w("".join(self.line_chars))
-            if self.line_mode in (LINE_HEADING, LINE_FENCE_OPEN):
-                self._w(RESET)
-            if self.line_mode == LINE_FENCE_OPEN:
-                self.in_fence = True
-
-        if emit_newline:
-            self._w("\n")
-
-        self.line_decided = False
-        self.line_mode, self.line_chars, self.prev_ch = LINE_NORMAL, [], None
-
-    # ----------------------------------------------------- inline machine
-    def _inline(self, ch):
-        prev, self.prev_ch = self.prev_ch, ch
-
-        if self.in_inline_code:
-            if ch == "`":
-                self._w("`" + RESET)
-                self.in_inline_code = False
-                return
-            self._w(ch)
-            return
-
-        if self.tag_buf or ch == "<":
-            candidate = self.tag_buf + ch
-            if candidate == OPEN_THINK:
-                self.tag_buf = ""
-                # Drop any active inline styles around the tag so THINK reads cleanly
-                if self.bold_marker or self.italic_marker:
-                    self._w(RESET)
-                self._w(THINK + OPEN_THINK)
-                self.in_think = True
-                return
-            if candidate == CLOSE_THINK:
-                self.tag_buf = ""
-                self._w(CLOSE_THINK + RESET)
-                self.in_think = False
-                # Restore any inline styles that were active before the tag
-                if self.bold_marker:
-                    self._w(BOLD)
-                if self.italic_marker:
-                    self._w(ITAL)
-                return
-            if OPEN_THINK.startswith(candidate) or CLOSE_THINK.startswith(candidate):
-                self.tag_buf = candidate
-                return
-            # Tag mismatch: emit accumulated chars as literal text
-            self._w(self.tag_buf)
-            self.tag_buf = ""
-            if ch == "<":
-                self.tag_buf = "<"
-                return
-
-        if self.in_think:
-            self._w(ch)
-            return
-
-        if ch in ("*", "_"):
-            if self.pending:
-                if self.pending[0] == ch:
-                    self._toggle_bold(ch, self.pending[1])
-                    self.pending = None
-                    return
-                self._resolve_pending(ch)
-            self.pending = (ch, prev)
-            return
-
-        self._resolve_pending(ch)
-
-        if ch == "`":
-            self._w(ICOD + "`")
-            self.in_inline_code = True
-            return
-
-        self._w(ch)
-
-    def _toggle_bold(self, marker, left):
-        # Closing is checked before the boundary rule, so a style can never
-        # get stuck on regardless of what follows it (here and in _resolve_pending).
-        if self.bold_marker == marker:
-            self._w(marker * 2 + RESET)
-            self.bold_marker = None
-        elif self.bold_marker or not _word_boundary_ok(marker, left):
-            self._w(marker * 2)
-        else:
-            self._w(BOLD + marker * 2)
-            self.bold_marker = marker
-
-    def _resolve_pending(self, next_ch):
-        if self.pending is None:
-            return
-        marker, left = self.pending
-        self.pending = None
-        if self.italic_marker == marker:
-            self._w(marker + RESET)
-            self.italic_marker = None
-        elif self.bold_marker or self.italic_marker or not _word_boundary_ok(marker, left, next_ch):
-            self._w(marker)
-        else:
-            self._w(ITAL + marker)
-            self.italic_marker = marker
-
-    def _flush_pending_literals(self):
-        if self.tag_buf:
-            self._w(self.tag_buf)
-            self.tag_buf = ""
-        if self.pending:
-            self._w(self.pending[0])
-            self.pending = None
-
-    def _close_inline_styles(self):
-        if self.in_inline_code or self.bold_marker or self.italic_marker:
-            self._w(RESET)
-            self.in_inline_code = False
-            self.bold_marker = None
-            self.italic_marker = None
-
-
-# ----------------------------------------------------------------- main
-
-
-def _run():
-    h = Highlighter()
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    fd = 0
-    try:
-        while True:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            text = decoder.decode(chunk)
-            if text:
-                h.feed(text)
-                sys.stdout.flush()
-        tail = decoder.decode(b"", final=True)
-        if tail:
-            h.feed(tail)
-        h.flush()
-    except KeyboardInterrupt:
-        h.flush()
-    except BrokenPipeError:
-        try:
-            sys.stdout.close()
-        except Exception:
-            pass
-        try:
-            sys.stderr.close()
-        except Exception:
-            pass
-
-
-if __name__ == "__main__":
-    _run()
+# ---- main: decode bytes, feed chars, flush whatever is open at EOF or Ctrl-C --
+# Decoded by hand, not with an :encoding layer, which drops a cut-off char at EOF. A valid but
+# unfinished prefix waits for more bytes; each maximal invalid prefix becomes one U+FFFD,
+# which is what Python's errors="replace" does.
+my $PARTIAL = qr/\A(?:[\xc2-\xdf]|\xe0[\xa0-\xbf]?|[\xe1-\xec\xee\xef][\x80-\xbf]?|\xed[\x80-\x9f]?
+    |\xf0(?:[\x90-\xbf][\x80-\xbf]?)?|[\xf1-\xf3](?:[\x80-\xbf][\x80-\xbf]?)?|\xf4(?:[\x80-\x8f][\x80-\xbf]?)?)/x;
+my $bytes = '';
+$SIG{INT} = sub { exit 0 };    # exit still runs END, so Ctrl-C flushes like EOF
+while (defined(my $byte = <STDIN>)) {
+    $bytes .= $byte;
+    while ($bytes ne '') {
+        process($_) for split //, Encode::decode('UTF-8', $bytes, Encode::FB_QUIET);
+        last if $bytes eq '' || $bytes =~ /$PARTIAL\z/;
+        $bytes =~ s/$PARTIAL|\A.//s;
+        process("\x{FFFD}");
+    }
+}
+END {
+    process("\x{FFFD}") if $bytes ne '';
+    if ((!$mode && $line ne '') || $tag ne '' || $pend ne '') { end_line(0) } else { close_styles() }
+    print $RESET if $in_think;
+}
