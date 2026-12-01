@@ -3,7 +3,6 @@ https://bearblog.dev/discover/feed/
 https://raw.githubusercontent.com/huangboming/huggingface-daily-paper-feed/refs/heads/main/feed.xml "HF Daily Papers"
 https://www.lesswrong.com/feed.xml?view=curated-rss
 
-https://chuck.is/feed.xml
 https://aaadaaam.com/feed.xml
 https://adamj.eu/tech/atom.xml
 https://autodidacts.io/rss
@@ -14,6 +13,7 @@ https://blog.jsbarretto.com/index.xml
 https://blog.th0m.as/atom.xml
 https://castel.dev/rss.xml
 https://chameth.com/index.xml
+https://chuck.is/feed.xml
 https://codemadness.org/rss.xml
 https://daniel.haxx.se/blog/feed/
 https://dev.jimgrey.net/feed
@@ -21,6 +21,7 @@ https://dnhkng.github.io/feed.xml
 https://erock.prose.sh/rss
 https://eugene-andrienko.com/feed.xml
 https://ezhik.jp/feed.xml
+https://fzakaria.com/feed.xml
 https://gluer.org/atom/
 https://intellectualmathematics.com/feed/
 https://it-notes.dragas.net/feed.xml
@@ -42,6 +43,7 @@ https://ohadravid.github.io/index.xml
 https://ploum.net/atom_en.xml
 https://prose.sh/rss.atom
 https://ryan.freumh.org/atom.xml
+https://s.conao3.com/feed.xml
 https://sebastiano.tronto.net/blog/feed.xml
 https://sourcehut.org/blog/index.xml
 https://theahura.substack.com/feed
@@ -95,6 +97,45 @@ https://hakibenita.com/feeds/all.atom.xml
 https://kyo.iroiro.party/en/rss.xml
 https://phiresky.github.io/blog/atom.xml
 https://taylor.town/feed.xml
+
+https://bal-e.org/blog/feed.xml
+https://berthub.eu/articles/index.xml
+https://blog.ctms.me/index.xml
+https://blog.whenhen.com/rss.xml
+https://bogdanthegeek.github.io/blog/index.xml
+https://boristane.com/rss.xml
+https://ciechanow.ski/atom.xml
+https://dgross.ca/feed.xml
+https://dthompson.dev/feed.xml
+https://fediscience.org/@undonecs.rss "undonecs"
+https://geohot.github.io/blog/feed.xml
+https://gwern.substack.com/feed "Gwern newsletter"
+https://h4x0r.org/index.xml
+https://hintjens.com/feed/pages/pagename/blog%3A_start/category/blog/tags/-nofront/limit/999/t/Hintjens "Pieter Hintjens"
+https://iagoleal.com/rss.xml
+https://ianthehenry.com/posts/feed.xml
+https://karpathy.github.io/feed.xml
+https://karthinks.com/index.xml
+https://kristofferbalintona.me/feed.xml
+https://kvfrans.com/rss/
+https://kyle.au/feed.xml
+https://matklad.github.io/feed.xml
+https://moxie.org/feed.xml
+https://neatnik.net/feed.xml
+https://nesbitt.io/feed.xml
+https://offlinemark.com/feed/
+https://professorwerner.org/feed/
+https://scotto.me/feed.xml
+https://shannadige.com/rss.xml
+https://simondobson.org/rss.xml
+https://tangled.org/oppi.li/journal/feed.atom
+https://vincent.bernat.ch/en/blog/atom.xml
+http://www.kroah.com/log/index.rss
+https://www.chiply.dev/rss.xml
+https://www.iankduncan.com/rss.xml
+https://www.scattered-thoughts.net/atom.xml
+https://www.tedinski.com/feed.xml
+https://xvw.lol/atom.xml
 
 $(curl -sL 'http://export.arxiv.org/api/query?search_query=ti%3A%22continual+inspection%22+OR+ti%3A%22incremental+inspection%22+OR+ti%3A%22lifelong+learning%22+OR+ti%3A%22incremental+learning%22+OR+ti%3A%22continual+learning%22&sortBy=lastUpdatedDate&sortOrder=descending&start=0&max_results=200' | newsboat-arxiv-comments) "Continual Learning"
 
