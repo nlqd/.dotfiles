@@ -68,6 +68,40 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test ! -f \"$HOME/.claude/hooks/cut-output-hook.py\" || python3 -I \"$HOME/.claude/hooks/cut-output-hook.py\""
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test ! -f \"$HOME/.claude/hooks/guard-pkill.py\" || python3 -I \"$HOME/.claude/hooks/guard-pkill.py\""
+          },
+          {
+            "type": "command",
+            "command": "test ! -f \"$HOME/.claude/hooks/guard-zsh.py\" || python3 -I \"$HOME/.claude/hooks/guard-zsh.py\""
+          },
+          {
+            "type": "command",
+            "command": "test ! -f \"$HOME/.claude/hooks/guard-header-token.py\" || python3 -I \"$HOME/.claude/hooks/guard-header-token.py\""
+          },
+          {
+            "type": "command",
+            "command": "test ! -f \"$HOME/.claude/hooks/guard-kube.py\" || python3 -I \"$HOME/.claude/hooks/guard-kube.py\""
+          }
+        ]
+      }
     ]
   },
   "statusLine": {

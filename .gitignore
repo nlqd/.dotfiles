@@ -14,6 +14,10 @@
 !.claude/agents/**
 !.claude/commands/
 !.claude/commands/**
+!.claude/hooks/
+!.claude/hooks/**
+.claude/hooks/__pycache__/
+.claude/hooks/secret-files.txt
 !.claude/settings.json
 !.claude/themes/
 !.claude/themes/**
@@ -26,5 +30,6 @@
 
 .config/tmux/resurrect/
 .claude/skills/synced
+.claude/skills/.trash/
 /infra/
 /ansible/
