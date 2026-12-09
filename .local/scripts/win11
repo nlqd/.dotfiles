@@ -1,0 +1,581 @@
+#!/usr/bin/env bash
+# win11 - run and drive the Windows 11 test VM (quickemu/qemu), for people and for
+# computer-use agents. Bare `win11` starts it with a viewer window. The VM is launched from the
+# generated windows-11.sh (see ~/.local/share/win11vm/HOW-TO-START.md), not by re-running
+# quickemu, because that file carries hand fixes that regeneration would overwrite.
+#
+# Control channel is QMP, because HMP cannot send ABSOLUTE pointer events and the VM uses a
+# usb-tablet. quickemu opens only an HMP monitor, so `start` idempotently adds a -qmp socket
+# to windows-11.sh. quickemu regenerating that file drops it again: `start` re-adds it.
+set -euo pipefail
+
+VMDIR="${WIN11_VMDIR:-$HOME/.local/share/win11vm}"
+VMSUB="$VMDIR/windows-11"
+LAUNCH="$VMSUB/windows-11.sh"
+QMP_SOCK="$VMSUB/windows-11-qmp.socket"
+export WIN11_AGENT_SOCK="$VMSUB/windows-11-agent.sock"
+STATE="${XDG_RUNTIME_DIR:-/tmp}/win11"
+USB_BUS="spicepass.0"
+mkdir -p "$STATE"
+
+die() { echo "win11: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+usage: win11 <command> [args]
+
+lifecycle
+  start [--view]            boot headless (adds the QMP socket if missing); --view opens a viewer
+  stop [--force]            ACPI shutdown, wait 90s; --force (or timeout) kills qemu
+  reset                     hard reset
+  status                    running state and screen size
+  view                      attach remote-viewer to the running VM
+  backup <name> | restore <name>   offline copies of the disk (VM must be stopped)
+  save <name> | load <name> | snaps    live snapshots (blocked on this VM by invtsc)
+
+screen
+  shot [-o FILE] [--max N]  PNG of the screen; --max N downsizes the long edge to N pixels.
+                            Later click/move/drag coordinates are read in the space of the last shot.
+  wait-ready [SECS]         block until the desktop is up: agent answers and explorer.exe runs (default 300)
+  wait-stable [SECS]        block until the screen stops changing (default timeout 30)
+
+input (coordinates are pixels in the last shot's space)
+  move X Y
+  click [X Y] [left|right|middle]
+  dclick [X Y]
+  drag X1 Y1 X2 Y2
+  scroll up|down [N]
+  type TEXT                 US layout; a trailing \n is Enter (use a real newline mid-text)
+  key COMBO...              e.g. enter, ctrl+alt+delete, win+r, alt+f4
+  release                   key-up for every key and button (clears a stuck key)
+
+guest agent (no screen needed)
+  exec [--ps] CMD...        run a command in the guest (cmd.exe, or PowerShell with --ps); prints output, returns its exit code
+  put LOCAL REMOTE          copy a file into the guest
+  get REMOTE LOCAL          copy a file out of the guest
+  agent-ping                succeeds when the guest agent answers
+
+peripherals
+  usb list                  host USB devices
+  usb attach VID:PID        pass a host device through
+  usb detach VID:PID
+EOF
+}
+
+# ---------- QMP + input, in python so JSON building stays sane ----------
+
+PY=$(
+  cat <<'PYEOF'
+import json, os, socket, struct, sys, time
+
+SOCK, STATE, DRY = sys.argv[1], sys.argv[2], os.environ.get("WIN11CTL_DRY") == "1"
+cmd, args = sys.argv[3], sys.argv[4:]
+
+def qmp(execute, arguments=None):
+    msg = {"execute": execute}
+    if arguments is not None:
+        msg["arguments"] = arguments
+    if DRY:
+        print(json.dumps(msg, sort_keys=True))
+        return {}
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(30)
+    s.connect(SOCK)
+    f = s.makefile("rw")
+    f.readline()
+    for m in ({"execute": "qmp_capabilities"}, msg):
+        f.write(json.dumps(m) + "\n")
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if "return" in r or "error" in r:
+                break
+    s.close()
+    if "error" in r:
+        sys.exit("qmp %s: %s" % (execute, r["error"].get("desc", r["error"])))
+    return r["return"]
+
+AGENT = os.environ.get("WIN11_AGENT_SOCK", "")
+
+def agent(execute, arguments=None, timeout=60):
+    """QEMU guest agent: needs the guest-sync handshake before the first real command."""
+    if DRY:
+        print(json.dumps({"agent": execute, "arguments": arguments}, sort_keys=True))
+        return {}
+    import base64  # noqa: F401
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(min(timeout, 10))  # a missing agent should fail fast, not after the full timeout
+    s.connect(AGENT)
+    f = s.makefile("rw", encoding="utf-8", errors="replace")
+    sync_id = int(time.time() * 1000) % 2**31
+    s.sendall(b"\xff")
+    f.write(json.dumps({"execute": "guest-sync", "arguments": {"id": sync_id}}) + "\n")
+    f.flush()
+    while True:
+        line = f.readline()
+        if not line:
+            sys.exit("agent: connection closed before answering (is QEMU-GA running in the guest?)")
+        try:
+            if json.loads(line).get("return") == sync_id:
+                break
+        except ValueError:
+            pass
+    s.settimeout(timeout)
+    msg = {"execute": execute}
+    if arguments is not None:
+        msg["arguments"] = arguments
+    f.write(json.dumps(msg) + "\n")
+    f.flush()
+    if execute == "guest-shutdown":
+        # A successful shutdown never replies (the agent dies with the guest), so silence
+        # is success; only an explicit error reply is a failure.
+        s.settimeout(3)
+        try:
+            line = f.readline()
+        except OSError:
+            return {}
+        if line and "error" in json.loads(line):
+            sys.exit("agent guest-shutdown: %s" % json.loads(line)["error"].get("desc"))
+        return {}
+    line = f.readline()
+    if not line:
+        sys.exit("agent %s: connection closed without a reply" % execute)
+    r = json.loads(line)
+    s.close()
+    if "error" in r:
+        sys.exit("agent %s: %s" % (execute, r["error"].get("desc", r["error"])))
+    return r["return"]
+
+def hmp(line):
+    return qmp("human-monitor-command", {"command-line": line})
+
+def read_state():
+    try:
+        return json.load(open(os.path.join(STATE, "last.json")))
+    except Exception:
+        return None
+
+def screen_size():
+    if DRY:
+        return 1280, 800
+    st = read_state()
+    if st:
+        return st["nw"], st["nh"]
+    return screenshot(os.path.join(STATE, "probe.png"), None)[:2]
+
+def screenshot(out, maxedge, record=True):
+    from PIL import Image
+    ppm = os.path.join(STATE, "raw-%d.ppm" % os.getpid())
+    if os.path.exists(ppm):
+        os.remove(ppm)
+    qmp("screendump", {"filename": ppm})
+    for _ in range(50):
+        if os.path.exists(ppm) and os.path.getsize(ppm) > 0:
+            break
+        time.sleep(0.1)
+    img = Image.open(ppm)
+    img.load()
+    os.remove(ppm)
+    nw, nh = img.size
+    if maxedge and max(nw, nh) > maxedge:
+        k = maxedge / max(nw, nh)
+        img = img.resize((round(nw * k), round(nh * k)), Image.LANCZOS)
+    img.save(out)
+    if record:  # internal polling (status, wait-stable) must not change the click coordinate space
+        tmp = os.path.join(STATE, "last.json.%d" % os.getpid())
+        json.dump({"nw": nw, "nh": nh, "sw": img.size[0], "sh": img.size[1]}, open(tmp, "w"))
+        os.replace(tmp, os.path.join(STATE, "last.json"))
+    return nw, nh, img.size[0], img.size[1]
+
+def to_abs(x, y):
+    nw, nh = screen_size()
+    st = read_state() or {"sw": nw, "sh": nh}
+    nx, ny = x * nw / st["sw"], y * nh / st["sh"]
+    clamp = lambda v, hi: max(0, min(hi, v))
+    return (round(clamp(nx, nw - 1) * 32767 / max(nw - 1, 1)),
+            round(clamp(ny, nh - 1) * 32767 / max(nh - 1, 1)))
+
+def send(events):
+    qmp("input-send-event", {"events": events})
+
+def pointer(x, y):
+    ax, ay = to_abs(x, y)
+    send([{"type": "abs", "data": {"axis": "x", "value": ax}},
+          {"type": "abs", "data": {"axis": "y", "value": ay}}])
+
+def button(name, down):
+    send([{"type": "btn", "data": {"button": name, "down": down}}])
+
+def click(button_name="left", count=1):
+    for _ in range(count):
+        button(button_name, True)
+        button(button_name, False)
+
+def key_event(qcode, down):
+    return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}
+
+# One event per call with a short gap: a guest that sees press and release in the same
+# instant can drop the release, leaving the key stuck and auto-repeating.
+KEY_GAP = float(os.environ.get("WIN11CTL_KEY_GAP", "0.02"))
+
+def press(qcodes):
+    for q in qcodes:
+        send([key_event(q, True)])
+        time.sleep(KEY_GAP)
+    for q in reversed(qcodes):
+        send([key_event(q, False)])
+        time.sleep(KEY_GAP)
+
+SHIFTED = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8",
+           "(": "9", ")": "0", "_": "minus", "+": "equal", "{": "bracket_left",
+           "}": "bracket_right", "|": "backslash", ":": "semicolon", '"': "apostrophe",
+           "<": "comma", ">": "dot", "?": "slash", "~": "grave_accent"}
+PLAIN = {" ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "=": "equal",
+         "[": "bracket_left", "]": "bracket_right", "\\": "backslash", ";": "semicolon",
+         "'": "apostrophe", ",": "comma", ".": "dot", "/": "slash", "`": "grave_accent"}
+
+def char_keys(c):
+    if c.isascii() and c.isalpha():
+        return (["shift"] if c.isupper() else []) + [c.lower()]
+    if c.isascii() and c.isdigit():
+        return [c]
+    if c in PLAIN:
+        return [PLAIN[c]]
+    if c in SHIFTED:
+        return ["shift", SHIFTED[c]]
+    sys.exit("cannot type %r: only US-layout ASCII is supported" % c)
+
+NAMES = {"enter": "ret", "return": "ret", "esc": "esc", "escape": "esc", "space": "spc",
+         "backspace": "backspace", "delete": "delete", "del": "delete", "tab": "tab",
+         "win": "meta_l", "super": "meta_l", "meta": "meta_l", "ctrl": "ctrl",
+         "control": "ctrl", "alt": "alt", "shift": "shift", "up": "up", "down": "down",
+         "left": "left", "right": "right", "home": "home", "end": "end",
+         "pgup": "pgup", "pageup": "pgup", "pgdn": "pgdn", "pagedown": "pgdn",
+         "insert": "insert", "menu": "menu", "minus": "minus", "equal": "equal",
+         "comma": "comma", "dot": "dot", "slash": "slash", "backslash": "backslash",
+         "semicolon": "semicolon", "apostrophe": "apostrophe", "grave": "grave_accent"}
+
+def combo_keys(combo):
+    out = []
+    low = combo.lower()
+    # "ctrl++" means ctrl and the plus key
+    parts = (low[:-2].split("+") + ["+"]) if low.endswith("++") else ([low] if low == "+" else low.split("+"))
+    for part in parts:
+        if not part:
+            sys.exit("empty key in %r" % combo)
+        if part == "plus":
+            out.extend(["shift", "equal"])
+        elif part in NAMES:
+            out.append(NAMES[part])
+        elif len(part) == 1:
+            out.extend(char_keys(part))
+        elif part[0] == "f" and part[1:].isdigit() and 1 <= int(part[1:]) <= 12:
+            out.append(part)
+        else:
+            sys.exit("unknown key %r" % part)
+    return out
+
+if cmd == "shot":
+    out, maxedge, i, record = os.path.join(STATE, "shot.png"), None, 0, True
+    while i < len(args):
+        if args[i] == "-o":
+            out, i = args[i + 1], i + 2
+        elif args[i] == "--max":
+            maxedge, i = int(args[i + 1]), i + 2
+        elif args[i] == "--no-record":
+            record, i = False, i + 1
+        else:
+            sys.exit("shot: unknown option %s" % args[i])
+    nw, nh, sw, sh = screenshot(out, maxedge, record)
+    print("%s %dx%d (native %dx%d)" % (out, sw, sh, nw, nh))
+elif cmd == "move":
+    pointer(float(args[0]), float(args[1]))
+elif cmd in ("click", "dclick"):
+    rest = list(args)
+    name = rest.pop() if rest and rest[-1] in ("left", "right", "middle") else "left"
+    if len(rest) == 2:
+        pointer(float(rest[0]), float(rest[1]))
+    elif rest:
+        sys.exit("%s: want X Y or nothing" % cmd)
+    click(name, 2 if cmd == "dclick" else 1)
+elif cmd == "drag":
+    x1, y1, x2, y2 = map(float, args)
+    pointer(x1, y1)
+    time.sleep(0.1)
+    button("left", True)
+    time.sleep(0.1)
+    for step in range(1, 6):
+        pointer(x1 + (x2 - x1) * step / 5, y1 + (y2 - y1) * step / 5)
+        time.sleep(0.05)
+    button("left", False)
+elif cmd == "scroll":
+    if not args or args[0] not in ("up", "down"):
+        sys.exit("scroll: want up|down [N]")
+    name = {"up": "wheel-up", "down": "wheel-down"}[args[0]]
+    for _ in range(int(args[1]) if len(args) > 1 else 3):
+        click(name)
+elif cmd == "type":
+    text = " ".join(args)
+    # A trailing backslash-n means Enter. Anywhere else it is literal, so Windows paths such as
+    # C:\new\notes type correctly; use a real newline character for Enter mid-text.
+    if text.endswith("\\n"):
+        text = text[:-2] + "\n"
+    for c in text:
+        press(char_keys(c))
+elif cmd == "key":
+    for combo in args:
+        press(combo_keys(combo))
+elif cmd == "release":
+    import string
+    codes = (list(string.ascii_lowercase) + list(string.digits) + list(set(NAMES.values()) | set(SHIFTED.values()) | set(PLAIN.values())) + ["shift_r", "ctrl_r", "alt_r", "meta_r"] + ["f%d" % n for n in range(1, 13)])
+    for c in codes:
+        send([key_event(c, False)])
+        time.sleep(KEY_GAP)
+    for b in ("left", "right", "middle"):
+        button(b, False)
+elif cmd == "exec":
+    import base64
+    ps = bool(args) and args[0] == "--ps"
+    line = " ".join(args[1:] if ps else args)
+    if not line:
+        sys.exit("exec: want a command line")
+    path, argv = ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", line]) if ps else ("cmd.exe", ["/c", line])
+    pid = agent("guest-exec", {"path": path, "arg": argv, "capture-output": True})
+    for _ in range(600):
+        st = agent("guest-exec-status", {"pid": pid["pid"]} if not DRY else {"pid": 0})
+        if DRY or st.get("exited"):
+            break
+        time.sleep(0.5)
+    else:
+        sys.exit("exec: timed out waiting for the command")
+    for key, out in (("out-data", sys.stdout), ("err-data", sys.stderr)):
+        if st.get(key):
+            out.write(base64.b64decode(st[key]).decode("utf-8", "replace"))
+    code = st.get("exitcode", 0)
+    if code > 255:  # the OS keeps only the low 8 bits, which could turn a failure into 0
+        sys.stderr.write("win11: guest exit code %d\n" % code)
+        code = 1
+    sys.exit(code)
+elif cmd == "put":
+    import base64
+    local, remote = args
+    h = agent("guest-file-open", {"path": remote, "mode": "wb"})
+    with open(local, "rb") as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            agent("guest-file-write", {"handle": h, "buf-b64": base64.b64encode(chunk).decode()})
+    agent("guest-file-close", {"handle": h})
+elif cmd == "get":
+    import base64
+    remote, local = args
+    h = agent("guest-file-open", {"path": remote, "mode": "rb"})
+    with open(local, "wb") as fh:
+        while True:
+            r = agent("guest-file-read", {"handle": h, "count": 262144})
+            fh.write(base64.b64decode(r["buf-b64"]))
+            if r["eof"]:
+                break
+    agent("guest-file-close", {"handle": h})
+elif cmd == "agent-ping":
+    agent("guest-ping")
+elif cmd == "agent-shutdown":
+    agent("guest-shutdown", {"mode": "powerdown"})
+elif cmd == "hmp":
+    print(hmp(" ".join(args)), end="")
+elif cmd == "qmp":
+    print(json.dumps(qmp(args[0], json.loads(args[1]) if len(args) > 1 else None)))
+else:
+    sys.exit("internal: unknown command %s" % cmd)
+PYEOF
+)
+
+py() { python3 -c "$PY" "$QMP_SOCK" "$STATE" "$@"; }
+hmp() { py hmp "$@"; }
+
+# ---------- lifecycle ----------
+
+qemu_pid() { pgrep --newest --exact windows-11 || true; }
+running() { [ -n "$(qemu_pid)" ]; }
+need_running() { running || die "VM is not running (win11 start)"; }
+need_qmp() { need_running; [ -S "$QMP_SOCK" ] || die "no QMP socket; this VM was started without it (win11 stop, then start)"; }
+
+ensure_qmp_arg() {
+  [ -f "$LAUNCH" ] || die "missing $LAUNCH; see $VMDIR/HOW-TO-START.md"
+  # HOW-TO-START.md: the trailing 2>/dev/null turns a real qemu crash into a silent exit.
+  sed --in-place 's|^\( *-serial none\) 2>/dev/null$|\1|' "$LAUNCH"
+  grep --quiet 'windows-11-qmp.socket' "$LAUNCH" && return 0
+  # Insert before the existing -monitor line, keeping the generated script's shape.
+  sed --in-place 's|^\( *\)-monitor unix:|\1-qmp unix:windows-11/windows-11-qmp.socket,server,nowait \\\n\1-monitor unix:|' "$LAUNCH"
+  grep --quiet 'windows-11-qmp.socket' "$LAUNCH" || die "could not add QMP socket to $LAUNCH (no -monitor line?)"
+  echo "added QMP socket to $LAUNCH"
+}
+
+cmd_start() {
+  running && die "VM already running"
+  local iso="$VMSUB/windows-11.iso"
+  if [ ! -f "$iso" ]; then
+    cat >&2 <<EOM
+Windows 11 ISO not found at:
+  $iso
+
+Microsoft blocks automated ISO download by IP, so get it once by hand:
+  1. Open https://www.microsoft.com/en-us/software-download/windows11
+  2. Download the Windows 11 (multi-edition) x64 ISO for your language
+  3. Save it to exactly the path above, then run 'win11' again.
+EOM
+    exit 1
+  fi
+  ensure_qmp_arg
+  rm -f "$QMP_SOCK"
+  (cd "$VMDIR" && setsid -f bash windows-11/windows-11.sh >windows-11/launch.log 2>&1 </dev/null)
+  for _ in $(seq 100); do
+    [ -S "$QMP_SOCK" ] && break
+    sleep 0.2
+  done
+  [ -S "$QMP_SOCK" ] || die "QMP socket never appeared; see $VMSUB/launch.log"
+  echo "started (pid $(qemu_pid))"
+  if [ "${1:-}" = "--view" ]; then cmd_view; fi
+}
+
+cmd_stop() {
+  need_running
+  if [ "${1:-}" != "--force" ]; then
+    # The guest agent shuts Windows down cleanly even with the screen locked or asleep; ACPI is the fallback.
+    py agent-shutdown 2>/dev/null || { [ -S "$QMP_SOCK" ] && py qmp system_powerdown >/dev/null; } || true
+    for _ in $(seq 90); do
+      running || { echo "stopped"; return 0; }
+      sleep 1
+    done
+    echo "ACPI shutdown timed out; forcing" >&2
+  fi
+  if [ -S "$QMP_SOCK" ]; then py qmp quit >/dev/null || true; else kill "$(qemu_pid)"; fi
+  for _ in $(seq 20); do
+    running || { echo "stopped (forced)"; return 0; }
+    sleep 0.5
+  done
+  die "qemu still running"
+}
+
+cmd_status() {
+  if ! running; then echo "stopped"; return 0; fi
+  [ -S "$QMP_SOCK" ] || { echo "running (pid $(qemu_pid)), no QMP socket"; return 0; }
+  local st size
+  st=$(py qmp query-status | jq --raw-output .status)
+  size=$(py shot --no-record -o "$STATE/status.png" | sed 's/.*(native \(.*\))/\1/')
+  echo "running (pid $(qemu_pid)) $st screen $size"
+}
+
+cmd_view() {
+  need_running
+  setsid -f remote-viewer "spice+unix://$VMSUB/windows-11.sock" >/dev/null 2>&1 </dev/null
+}
+
+cmd_wait_ready() {
+  local deadline=$((SECONDS + ${1:-300}))
+  need_running
+  # The agent is a service that starts before login, so also require the desktop shell.
+  until py exec --ps 'if (Get-Process explorer -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }' >/dev/null 2>&1; do
+    running || die "VM exited while waiting"
+    [ "$SECONDS" -lt "$deadline" ] || die "guest agent not up after ${1:-300}s"
+    sleep 3
+  done
+  echo "ready"
+}
+
+cmd_wait_stable() {
+  local deadline=$((SECONDS + ${1:-30})) prev="" cur
+  need_qmp
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    py shot --no-record -o "$STATE/stable.png" >/dev/null
+    cur=$(sha256sum "$STATE/stable.png" | cut --delimiter=' ' --fields=1)
+    [ "$cur" = "$prev" ] && { echo "stable"; return 0; }
+    prev=$cur
+    sleep 1
+  done
+  die "screen still changing after ${1:-30}s"
+}
+
+# Offline disk copies: live snapshots are blocked by the VM's invtsc CPU flag.
+BACKUPS="${WIN11_BACKUPS:-/mnt/storage/old_logs/win11vm/backups}"
+
+cmd_backup() {
+  local verb="$1" name="$2" disk
+  [ -n "$name" ] || die "$verb NAME"
+  running && die "stop the VM first (win11 stop)"
+  disk=$(readlink --canonicalize "$VMSUB/disk.qcow2")
+  mkdir -p "$BACKUPS"
+  if [ "$verb" = backup ]; then
+    [ ! -e "$BACKUPS/$name.qcow2" ] || die "backup $name already exists"
+    cp --reflink=auto "$disk" "$BACKUPS/$name.qcow2"
+  else
+    [ -f "$BACKUPS/$name.qcow2" ] || die "no backup named $name in $BACKUPS"
+    cp --reflink=auto "$BACKUPS/$name.qcow2" "$disk"
+  fi
+  echo "$verb $name ok"
+}
+
+# ---------- peripherals ----------
+
+# Dry-run shows the QMP command; a real run hides the (empty) reply.
+quiet_unless_dry() { if [ "${WIN11CTL_DRY:-}" = 1 ]; then cat; else cat >/dev/null; fi; }
+
+usb_id() { local v=${1,,}; echo "usb-${v/:/-}"; }
+
+cmd_usb() {
+  case "${1:-}" in
+  list) lsusb ;;
+  attach | detach)
+    [[ "${2:-}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || die "usb $1: want VID:PID like 046d:c52b"
+    [ "${WIN11CTL_DRY:-}" = 1 ] || need_qmp
+    if [ "$1" = attach ]; then
+      py qmp device_add "{\"driver\":\"usb-host\",\"id\":\"$(usb_id "$2")\",\"bus\":\"$USB_BUS\",\"vendorid\":$((16#${2%:*})),\"productid\":$((16#${2#*:}))}" | quiet_unless_dry
+    else
+      py qmp device_del "{\"id\":\"$(usb_id "$2")\"}" | quiet_unless_dry
+    fi
+    echo "$1 $2 ok"
+    ;;
+  *) usage >&2; exit 2 ;;
+  esac
+}
+
+# ---------- dispatch ----------
+
+c="${1:-}"
+[ $# -gt 0 ] && shift
+case "$c" in
+start) cmd_start "$@" ;;
+stop) cmd_stop "$@" ;;
+reset) need_qmp; py qmp system_reset >/dev/null; echo reset ;;
+status) cmd_status ;;
+view) cmd_view ;;
+save | load)
+  need_qmp
+  [ -n "${1:-}" ] || die "$c NAME"
+  # HMP reports failures as plain text with exit 0, so an empty reply is the only success.
+  r=$(hmp "$([ "$c" = save ] && echo savevm || echo loadvm) $1")
+  [ -z "$r" ] || die "$r (live snapshots do not work with this VM's invtsc CPU flag; use backup/restore)"
+  echo "$c $1 ok"
+  ;;
+backup | restore) cmd_backup "$c" "${1:-}" ;;
+snaps) if running; then hmp "info snapshots"; else qemu-img snapshot --list "$VMSUB/disk.qcow2"; fi ;;
+shot | move | click | dclick | drag | scroll | type | key | release)
+  [ "${WIN11CTL_DRY:-}" = 1 ] || need_qmp
+  py "$c" "$@"
+  ;;
+exec | put | get | agent-ping)
+  # These only use the guest agent, so a VM started without the QMP socket still works.
+  [ "${WIN11CTL_DRY:-}" = 1 ] || need_running
+  py "$c" "$@"
+  ;;
+wait-ready) cmd_wait_ready "$@" ;;
+wait-stable) cmd_wait_stable "$@" ;;
+usb) cmd_usb "$@" ;;
+"")
+  # Bare `win11` keeps its old meaning: bring the VM up in a viewer window.
+  if running; then cmd_view; else cmd_start --view; fi
+  ;;
+-h | --help | help) usage ;;
+*) usage >&2; exit 2 ;;
+esac

@@ -124,12 +124,11 @@ post_user_message() {
     -F 'local_mcp_server_id=4331da01-91fb-414e-9a94-8671425989d0'
 }
 
-# chunk can be part of json, one json, or mutliple json
 parse_response_stream() {
-  node -e "process.stdin.on('data', data => process.stdout.write(
-    JSON.parse('[' + data.toString().replaceAll('}{', '},{') + ']')
-        .map(d => d.chunks || '').join(''))
-  )"
+  node -e '
+    const parser = require(process.argv[1]).makeStreamParser((delta) => process.stdout.write(delta));
+    process.stdin.setEncoding("utf8").on("data", parser.push).on("end", parser.end);
+  ' "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/skydeck-stream.js"
 }
 
 get_response_stream() {
@@ -192,11 +191,12 @@ get_pods() {
 
 pick_pod_id() {
   local selected
-  selected=$(
-    ([[ -z $1 ]] &&
-      (get_pods | jq -c '.results[] | { id, name, status }' | fzf --prompt="Select a pod: ")) ||
-      (get_pods | jq -c '.results[] | { id, name, status }' | fzf --filter "$1" | head -n 1)
-  )
+  # A cancelled or tty-less picker must select nothing, never fall back to the first pod.
+  if [[ -z $1 ]]; then
+    selected=$(get_pods | jq -c '.results[] | { id, name, status }' | fzf --prompt="Select a pod: ")
+  else
+    selected=$(get_pods | jq -c '.results[] | { id, name, status }' | fzf --filter "$1" | head -n 1)
+  fi
   [[ -z "$selected" ]] && return
   jq -r '.id' <<<"$selected"
 }
@@ -253,8 +253,9 @@ pod_shell() {
     term_json=$(call -X POST -d '{}' "$BASE_URL/pods/instances/$pod_id/terminals/")
     term_id=$(jq -r '.session.id // empty' <<<"$term_json")
     [[ -z "$term_id" ]] && abort "Failed to create terminal: $term_json"
+    # Only close terminals this run created; a reused one may hold someone's work.
+    trap "close_terminal '$pod_id' '$term_id'; teardown_mesh_bg '$mesh_pid' '$mesh_id_file'" EXIT
   fi
-  trap "close_terminal '$pod_id' '$term_id'; teardown_mesh_bg '$mesh_pid' '$mesh_id_file'" EXIT
 
   attach_json=$(call -X POST -d '{"role":"driver"}' "$BASE_URL/pods/instances/$pod_id/terminals/$term_id/attach/")
   token=$(jq -r '.token // empty' <<<"$attach_json")
@@ -286,7 +287,7 @@ function splitOnDetach(chunk) {
 const { SDAI_WS_URL, SDAI_TOKEN, SDAI_COOKIE } = process.env;
 require("https").get({
   hostname: "admin.skydeck.ai", path: `${SDAI_WS_URL}?token=${encodeURIComponent(SDAI_TOKEN)}`,
-  headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "AAAAAAAAAAAAAAAAAAAAAA==", Origin: "https://eastagile.skydeck.ai", Cookie: `eastagile_access=${SDAI_COOKIE}` },
+  headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "AAAAAAAAAAAAAAAAAAAAAA==", Origin: "https://eastagile.skydeck.ai", Cookie: `__Host-eastagile_access=${SDAI_COOKIE}` },
 }, (r) => { console.error(`sdai pod: HTTP ${r.statusCode}`); process.exit(1); })
   .on("error", (e) => { console.error(`sdai pod: ${e.message}`); process.exit(1); })
   .on("upgrade", (_res, socket, head) => {

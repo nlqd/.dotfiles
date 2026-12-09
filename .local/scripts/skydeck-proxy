@@ -18,6 +18,8 @@ const MCP_SERVER_ID = '4331da01-91fb-414e-9a94-8671425989d0';
 // instance, not per-project - a small cap here means an idle session (overnight, or just
 // while other projects stay active) gets silently LRU-evicted and loses its conversation on
 // the next message. Entries are lightweight (message text arrays), so keep a lot of them.
+const { balancedEnd, makeStreamParser } = require(path.join(__dirname, 'skydeck-stream.js'));
+
 const MAX_SESSIONS = 500;
 
 function getOrCreateToken() {
@@ -90,7 +92,8 @@ function runCurl(args, onChunk) {
   return new Promise((resolve, reject) => {
     const proc = spawn('curl', ['-s', ...args]);
     const chunks = [];
-    proc.stdout.on('data', (c) => (onChunk ? onChunk(c.toString()) : chunks.push(c)));
+    if (onChunk) proc.stdout.setEncoding('utf8'); // keeps multi-byte characters whole across reads
+    proc.stdout.on('data', (c) => (onChunk ? onChunk(c) : chunks.push(c)));
     proc.on('close', (code) =>
       code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(`curl exited ${code}`))
     );
@@ -157,26 +160,27 @@ async function postMessage({ modelId, conversationId, messageText, useMcp }) {
 async function streamResponse(messageId, onDelta) {
   let receivedAny = false;
   await withRetry(
-    () =>
-      call(
-        [`${BASE_URL}/conversations/streaming/`, '--data', JSON.stringify({ message_id: messageId }), '--no-buffer'],
-        (text) => {
-          let parsed;
-          try {
-            parsed = JSON.parse('[' + text.replaceAll('}{', '},{') + ']');
-          } catch {
-            return;
-          }
-          for (const item of parsed) {
-            if (item && item.chunks) {
-              receivedAny = true;
-              onDelta(item.chunks);
-            }
-          }
-        }
-      ),
+    async () => {
+      const parser = makeStreamParser((delta) => {
+        receivedAny = true;
+        onDelta(delta);
+      });
+      // --fail: bare text is a valid reply, so an HTTP error body must not pass as one.
+      await call(
+        [`${BASE_URL}/conversations/streaming/`, '--fail', '--data', JSON.stringify({ message_id: messageId }), '--no-buffer'],
+        parser.push
+      );
+      parser.end();
+      if (!receivedAny) throw new Error('empty reply (the model returned nothing)');
+    },
     { shouldRetry: () => !receivedAny }
   );
+}
+
+// Headers stay unsent until the first write, so a failure before any output can still be a 502.
+function failUpstream(res, e) {
+  if (res.headersSent) return res.destroy();
+  res.writeHead(502, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: `skydeck error: ${e.message}`, type: 'api_error' } }));
 }
 
 function stripThink(text) {
@@ -247,35 +251,13 @@ function formatToolsInstructions(tools) {
 
 function firstBalancedJson(text) {
   const start = text.indexOf('{');
-  if (start === -1) return null;
-  let depth = 0;
-  // JSON-string-aware: raw braces inside string values (regex patterns, LaTeX
-  // source, code snippets - all common in tool-call arguments) don't affect
-  // nesting depth here, only unescaped structural braces outside a string do.
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === '{') depth++;
-    else if (ch === '}') {
-      depth--;
-      if (depth === 0) {
-        try {
-          return JSON.parse(text.slice(start, i + 1));
-        } catch {
-          return null;
-        }
-      }
-    }
+  const end = start === -1 ? -1 : balancedEnd(text, start);
+  if (end === -1) return null;
+  try {
+    return JSON.parse(text.slice(start, end));
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function extractToolCall(text) {
@@ -530,17 +512,23 @@ async function handleChatCompletions(req, res) {
 
     if (stream && !bufferForTools) {
       let full = '';
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
       const stripper = makeThinkStripper();
-      await streamResponse(messageId, (rawDelta) => {
-        full += rawDelta;
-        const delta = stripper(rawDelta);
-        if (!delta) return;
-        res.write(`data: ${JSON.stringify({
-          id, object: 'chat.completion.chunk', created, model,
-          choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
-        })}\n\n`);
-      });
+      try {
+        await streamResponse(messageId, (rawDelta) => {
+          full += rawDelta;
+          const delta = stripper(rawDelta);
+          if (!delta) return;
+          res.write(`data: ${JSON.stringify({
+            id, object: 'chat.completion.chunk', created, model,
+            choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
+          })}\n\n`);
+        });
+      } catch (e) {
+        return failUpstream(res, e);
+      }
       res.write(`data: ${JSON.stringify({
         id, object: 'chat.completion.chunk', created, model,
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
@@ -556,7 +544,11 @@ async function handleChatCompletions(req, res) {
     }
 
     let full = '';
-    await streamResponse(messageId, (delta) => { full += delta; });
+    try {
+      await streamResponse(messageId, (delta) => { full += delta; });
+    } catch (e) {
+      return failUpstream(res, e);
+    }
     const cleanFull = stripThink(full);
     const toolCall = extractToolCall(cleanFull);
 

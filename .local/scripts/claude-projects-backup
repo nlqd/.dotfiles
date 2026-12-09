@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Snapshot ~/.claude/projects onto /mnt/storage (separate disk, btrfs).
+#
+# WHY hardlink snapshots and never --delete against a single mirror: the failure
+# this exists for was an accidental `rm -r ~/.claude/projects`. A plain mirroring
+# rsync would have faithfully replicated that deletion. Each run instead writes a
+# new dated tree whose unchanged files are hardlinks into the previous one, so a
+# snapshot costs only what changed but any one of them is a complete restore point.
+set -euo pipefail
+
+SRC="/home/dungngo/.claude/projects/"
+# Under old_logs because /mnt/storage itself is root-owned and old_logs is not.
+# Nothing about the scheme depends on the location; move it and change this line.
+DEST_ROOT="/mnt/storage/old_logs/claude-backups"
+STAMP="$(date +%Y-%m-%dT%H%M%S)"
+DEST="$DEST_ROOT/$STAMP"
+LATEST="$DEST_ROOT/latest"
+KEEP=14
+LOG="$DEST_ROOT/backup.log"
+
+mkdir -p "$DEST_ROOT"
+
+link_dest=()
+[ -d "$LATEST" ] && link_dest=(--link-dest="$(readlink -f "$LATEST")")
+
+rsync --archive --hard-links --partial-dir=.rsync-partial \
+      --exclude='.rsync-partial' \
+      "${link_dest[@]}" \
+      "$SRC" "$DEST.incomplete/"
+
+# These live outside projects/ but are what makes a restore legible: .claude.json is
+# the registry of every project path Claude knows, which is how the 2026-08-05 loss was
+# scoped at all. Credentials are deliberately NOT copied.
+mkdir -p "$DEST.incomplete/_config"
+for f in /home/dungngo/.claude.json /home/dungngo/.claude/history.jsonl; do
+  [ -f "$f" ] && cp --preserve=timestamps "$f" "$DEST.incomplete/_config/"
+done
+
+mv "$DEST.incomplete" "$DEST"
+ln --symbolic --force --no-dereference "$DEST" "$LATEST"
+
+printf '%s  ok  %s  files=%s  apparent=%s\n' \
+  "$STAMP" "$DEST" \
+  "$(find "$DEST" -type f | wc -l)" \
+  "$(du --summarize --human-readable --apparent-size "$DEST" | cut -f1)" >> "$LOG"
+
+# Prune oldest, keeping KEEP dated snapshots. Never touches `latest`.
+mapfile -t old < <(find "$DEST_ROOT" -maxdepth 1 -mindepth 1 -type d -name '20*' -printf '%f\n' | sort | head -n -"$KEEP")
+for d in "${old[@]:-}"; do
+  [ -n "$d" ] || continue
+  rm -rf -- "${DEST_ROOT:?}/$d"
+  printf '%s  pruned %s\n' "$STAMP" "$d" >> "$LOG"
+done

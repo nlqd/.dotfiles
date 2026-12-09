@@ -1,0 +1,91 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = [
+#   "pycryptodome",
+#   "secretstorage",
+# ]
+# ///
+
+from Crypto.Cipher import AES
+from Crypto.Hash import SHA1
+from Crypto.Protocol.KDF import PBKDF2
+import secretstorage
+import sqlite3
+import shutil
+import tempfile
+import os
+
+
+def get_chrome_password():
+    bus = secretstorage.dbus_init()
+    collection = secretstorage.get_default_collection(bus)
+    if collection.is_locked():
+        collection.unlock()
+    for item in collection.get_all_items():
+        if item.get_label() == "Chrome Safe Storage":
+            return item.get_secret()
+    return b"peanuts"
+
+
+def decrypt(key, data, db_version):
+    de = AES.new(key, AES.MODE_CBC, IV=b" " * 16).decrypt(data)
+    de = de[:-de[-1]]
+    if db_version >= 24:
+        de = de[32:]
+    return de
+
+
+if __name__ == "__main__":
+    import sys
+
+    host = sys.argv[1] if len(sys.argv) > 1 else 'admin.skydeck.ai'
+    name_pattern = sys.argv[2] if len(sys.argv) > 2 else ('%eastagile_%' if host == 'admin.skydeck.ai' else None)
+
+    filepath = os.path.expanduser("~/.config/google-chrome/Default/Cookies")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".db") as tmp:
+        tmp_path = tmp.name
+    shutil.copy2(filepath, tmp_path)
+
+    try:
+        # Chrome's own Linux parameters: one round of HMAC-SHA1, so pycryptodome's stronger-defaults warning doesn't apply
+        key = PBKDF2(get_chrome_password(), b"saltysalt", 16, 1, hmac_hash_module=SHA1)
+
+        conn = sqlite3.connect(tmp_path)
+        conn.text_factory = bytes
+
+        db_version = conn.execute("SELECT value FROM meta WHERE key='version'").fetchone()
+        db_version = int(db_version[0]) if db_version else 24
+
+        if name_pattern:
+            sql = f"""
+SELECT host_key, path, is_secure, name, value, encrypted_value, ((expires_utc/1000000)-11644473600)
+FROM cookies
+WHERE host_key LIKE '%{host}%' AND name LIKE '{name_pattern}'
+"""
+        else:
+            sql = f"""
+SELECT host_key, path, is_secure, name, value, encrypted_value, ((expires_utc/1000000)-11644473600)
+FROM cookies
+WHERE host_key LIKE '%{host}%'
+"""
+
+        for (host_key, path, is_secure, name, value, encrypted_value, exptime) in conn.execute(sql):
+            host_key, path, name = host_key.decode("utf-8"), path.decode("utf-8"), name.decode("utf-8")
+            secure = str(bool(is_secure)).upper()
+            exptime = max(exptime, 0)
+
+            if encrypted_value[:3] in (b"v10", b"v11"):
+                value = decrypt(key, encrypted_value[3:], db_version).decode("utf-8")
+            elif value:
+                value = value.decode("utf-8")
+            else:
+                continue
+
+            print(f"#HttpOnly_{host_key}", "FALSE", path, secure, exptime, name, value, sep="\t")
+
+        conn.close()
+    finally:
+        os.unlink(tmp_path)
+
+# vim:ft=python:
