@@ -14,10 +14,10 @@ mkdir --parents "$broot/meta" "$broot/log/lead"
 printf '{"name":"lead"}\n' > "$broot/meta/lead.json"
 printf '%s\n' '# worker	pane	session	inbox' \
   '# a note line' \
-  'lead	agents:2.1	x	lead' \
-  'ci	agents:5.1	x	ci' \
-  '#old-model (dead since last week, bare zsh pane)	agents:8.1	x	old-model' \
-  '#iso	core:4.1	iso	iso' > "$broot/workers.tsv"
+  'lead	main:2.1	x	lead' \
+  'ci	main:5.1	x	ci' \
+  '#old-model (dead since last week, bare zsh pane)	main:8.1	x	old-model' \
+  '#iso	aux:4.1	iso	iso' > "$broot/workers.tsv"
 sed 's/^#old-model ([^\t]*/old-model/' "$broot/workers.tsv" > "$broot/restored.tsv"
 cat > "$broot/guard-bus.json" <<JSON
 {"user_inbox": "boss", "roster_file": "$broot/workers.tsv", "off_roster_file": "$broot/off-roster-names.txt",
@@ -42,7 +42,7 @@ allow() { feed "$2"; check "allow: $1" 0 "$rc"; }
 lastlog() { tail --lines=1 "$GUARD_BUS_ROSTER_LOG" 2>/dev/null | cut --fields=3-; }
 
 # --- a commented-out row: refused by default ---
-refuse "send to a commented row" "claude-bus send old-model lead 'answer on 1367790, due 10:00'"
+refuse "send to a commented row" "claude-bus send old-model lead 'answer on 1234567, due 10:00'"
 check "the reason names the roster file" 1 "$(grep --count --fixed-strings "$broot/workers.tsv" <<<"$err")"
 check "the reason says to restore the row" 1 "$(grep --count 'restore its row' <<<"$err")"
 check "the hit is logged as commented" "refused	to=old-model,commented" "$(lastlog)"
@@ -70,11 +70,11 @@ GUARD_BUS_WORKERS=$broot/nonexistent allow "no readable roster: allowed" "claude
 GUARD_BUS_CONFIG=$broot/none.json allow "no config and no GUARD_BUS_WORKERS: rule 15 is off" "claude-bus send old-model lead 'x'"
 
 # --- a missing name: logged, refused only with the switch ---
-allow "a name with no row is logged by default" "claude-bus send olm lead 'x'"
-check "and the log says missing" "logged	to=olm,missing" "$(lastlog)"
+allow "a name with no row is logged by default" "claude-bus send spare lead 'x'"
+check "and the log says missing" "logged	to=spare,missing" "$(lastlog)"
 allow "the '# worker' header is no commented row" "claude-bus send worker lead 'x'"
 check "and it counts as missing, not commented" "logged	to=worker,missing" "$(lastlog)"
-GUARD_BUS_ROSTER_MISSING_REFUSE=1 refuse "GUARD_BUS_ROSTER_MISSING_REFUSE=1 refuses a missing name" "claude-bus send olm lead 'x'"
+GUARD_BUS_ROSTER_MISSING_REFUSE=1 refuse "GUARD_BUS_ROSTER_MISSING_REFUSE=1 refuses a missing name" "claude-bus send spare lead 'x'"
 check "the reason says it has no row" 1 "$(grep --count 'it has no row' <<<"$err")"
 GUARD_BUS_ROSTER_MISSING_REFUSE=1 allow "the user's inbox stays allowed with the missing switch on" "claude-bus send boss lead 'x'"
 GUARD_BUS_ROSTER_MISSING_REFUSE=1 allow "a listed script inbox stays allowed with the switch on" "claude-bus send tracker lead 'x'"

@@ -2,7 +2,7 @@
 """PreToolUse hook for Bash: refuse kubectl/helm with no explicit cluster on the same command line.
 
 Why: the default kube context can point at any cluster, a production one included. A bare
-'kubectl --namespace ci label secret ...' typed into a fresh shell goes wherever that default points.
+'kubectl --namespace apps annotate pod ...' typed into a fresh shell goes wherever that default points.
 
 A kubectl/kubecolor/helm/stern call passes when the same command line pins the cluster:
   --context NAME / --kube-context NAME (helm) / --kubeconfig FILE, with or without =,
@@ -18,8 +18,8 @@ and the command text of tmux send-keys/new-window/split-window/respawn-*/run-she
 shell, so a pin in this one does not reach it.
 Unparsable input naming kubectl/helm/stern with no pin word anywhere is refused; other unparsable input passes.
 
-Also refuses a `kubectl get` of secrets whose output can carry their values (an agent once wrote .data to a file
-under the default umask): -o yaml/json/*-file, -v 8 and up (the response body), --raw under /secrets, and a
+Also refuses a `kubectl get` of secrets whose output can carry their values (.data written to a file
+under the default umask is readable by others): -o yaml/json/*-file, -v 8 and up (the response body), --raw under /secrets, and a
 jsonpath/custom-columns/template that prints the whole object or any path but .type/.kind/.apiVersion/.immutable or a
 safe .metadata field (name, labels.*, ownerReferences.*, ...). No opt-out: a umask cannot be checked here, because
 redirect targets are not seen. Gaps: ssh, -f/-k, a resource in a variable, view-last-applied, create --dry-run -o yaml.
@@ -65,7 +65,7 @@ REASON = ("{tool} with no explicit cluster: every kube command must name its clu
           "can point anywhere, production included. "
           "Pin it on the same command line: --context NAME (helm: --kube-context NAME), --kubeconfig FILE, or a "
           "KUBECONFIG=FILE prefix. 'kubectl config get-contexts' lists the names.")
-# update-kubeconfig switches the default file's current-context to the new cluster: how prod became the default
+# update-kubeconfig switches the default file's current-context to the new cluster
 UPDATE_REASON = ("aws eks update-kubeconfig with no --kubeconfig writes ~/.kube/config and makes this cluster the "
                  "host's default context. Write it to its own file: --kubeconfig ~/.kube/<cluster>.yaml.")
 CTX_REASON = ("{tool} with an argument rewrites ~/.kube/config, the host's default context. "

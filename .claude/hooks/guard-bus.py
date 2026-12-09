@@ -171,7 +171,7 @@ CAUSE_WORD = re.compile(r"\b(?:time[ds]? ?out|timeouts?|killed|oom(?:killed|-kil
                         r"exit (?:code )?137|superseded|aborted|cancell?ed|stopped after \d+ ?min)\b",
                         re.IGNORECASE)
 # A state read is a claim either way ("was not stuck", "is NOT hung"), so NEGATED does not excuse these words.
-# The hyphen guards keep names like "stuck-pr-watch" out.
+# The hyphen guards keep names like "stuck-job-watch" out.
 STATE_WORD = re.compile(r"(?<![\w-])(?:stuck|hung|not (?:yet )?started|got (?:the|a) seat|re-?queued?|"
                         r"waiting for (?:a |the )?seat)(?![\w-])", re.IGNORECASE)
 # "timeout 200 bash ..." in a message is a command, not a cause.
@@ -213,7 +213,7 @@ QUOTED = re.compile(r"(?<!\w)\"[^\"\n]{0,2000}\"|“[^”\n]{0,2000}”|`[^`\n]{
                     r"|^[ \t]*>.*$", re.MULTILINE)
 DUE_REFUSES = os.environ.get("GUARD_BUS_DUE_REFUSE") == "1"
 SLASH_RESTART = r"(?<![\w./~-])/restart(?![\w-])"
-# "restarted ci-agent-1" is a host, and "restarted 10:30" would match a numeric meta name.
+# "restarted ci-node-1" is a host, and "restarted 10:30" would match a numeric meta name.
 RESTARTED_LANE = r"\brestarted\s+(?:the\s+)?(?:{0})(?![\w:.-])"
 RESTART_REFUSES = os.environ.get("GUARD_BUS_RESTART_REFUSE") == "1"
 # rule 12: a UTC stamp next to a clock time that names no zone
@@ -227,7 +227,7 @@ LEAD_TIME = re.compile(rf"^\s*(?:[\w-]+\s+)?{CLOCK}(?![\w:.])")
 TZ_REFUSES = os.environ.get("GUARD_BUS_TZ_REFUSE") != "0"
 # Rule 13.
 # The release word must say where the fix goes: "do not touch master" is no target. It counts anywhere in the
-# message: a brief once named the branch ("off release-2026-11-19") one sentence before "fix it".
+# message: a brief can name the branch ("off release-branch") one sentence before "fix it".
 RELEASE_TARGET = re.compile(r"\b(?:on|off|to|into|onto|for|in)\s+(?:the\s+)?(?:release[- ](?:20\d\d-\d\d-\d\d|branch|fix|PR)|"
                             r"master|hotfix)\b", re.IGNORECASE)
 STOOD_DOWN = re.compile(r"\b(?:don'?t|do not|never|no need to) fix\b|\bFYI only\b", re.IGNORECASE)
@@ -252,7 +252,7 @@ INSTALL_REFUSES = os.environ.get("GUARD_BUS_INSTALL_REFUSE") != "0"
 INSTALL_NAME = re.compile(r"INSTALL[\w.-]*\.md")
 # Rule 17. "stay parked" follow-ups are left alone: the lane already got the first park mail.
 # One lookbehind per phrase: re needs each to be fixed-width. "stays parked until" (a PR), "still parked until" (a
-# follow-up) and "under the park for #N" (a noun) were the false hits in a replay.
+# follow-up) and "under the park for #N" (a noun) must not match.
 PARK_MAIL = re.compile(r"(?<!stay )(?<!stays )(?<!still )(?<!the )\bpark(?:ed)?\s+(?:now|for|until)\b", re.IGNORECASE)
 PARK_REFUSES = os.environ.get("GUARD_BUS_PARK_REFUSE") != "0"
 # rule 18: a bus brief that asks for a build on a host where builds are not allowed.
@@ -1022,7 +1022,7 @@ def check(command, lane, tok, root, transcript_path=None, config=None):
                 log_hit(root, "install", INSTALL_REFUSES, lane, ["to=" + bus_message(cmd)[0], "missing=" + str(len(lines))])
                 if INSTALL_REFUSES:
                     return ("Refused by guard-bus: this sends an INSTALL that install-lint refuses (an INSTALL that "
-                            "named only one copy of a file has gone out twice). " + " ".join(lines[:5]) + " Name every "
+                            "named only one copy of a file has gone out). " + " ".join(lines[:5]) + " Name every "
                             f"live copy in the files table, then run python3 -I -B {lint_script} <INSTALL.md> until it "
                             f"exits 0.{hint(lint)}")
         try:

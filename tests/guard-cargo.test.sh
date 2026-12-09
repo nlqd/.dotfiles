@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # guard-cargo.test.sh: pins guard-cargo.py, the PreToolUse hook that refuses a compiling cargo command inside a sandbox lane.
-# Why: an agent ran `cargo --jobs 8` in its memory-capped sandbox and was OOM-stopped twice; the rule "no cargo in the
+# Why: an agent ran `cargo --jobs 8` in its memory-capped sandbox and was OOM-stopped; the rule "no cargo in the
 # sandbox" lived only in memory and in briefs, and a restart brief dropped it. Builds go to CI.
 # No side effects: the hook only reads its stdin; the tests feed it the JSON Claude Code would send.
 # Run: bash tests/guard-cargo.test.sh                  .claude/hooks/guard-cargo.py
@@ -23,7 +23,7 @@ allow() { DBOX_LANE=${LANE-builder} feed "$2"; check "allow: $1" 0 "$rc"; }
 
 # --- compiling subcommands in a sandbox lane ---
 refuse "cargo build" 'cargo build --release'
-refuse "cargo test" 'cargo test --lib expand_native'
+refuse "cargo test" 'cargo test --lib parse_input'
 refuse "cargo check" 'cargo check -p app'
 refuse "cargo clippy" 'cargo clippy --all-targets'
 refuse "cargo run" 'cargo run --bin app -- --help'
@@ -57,10 +57,10 @@ refuse "guarded-build.sh with a floor" 'bash /home/user/bin/guarded-build.sh --f
 refuse "inside a subshell" '( cd x && cargo build )'
 refuse "inside braces" '{ cargo build; }'
 refuse "on the second line" $'echo start\ncargo build'
-allow "systemd-run --scope gives the build its own memory-capped scope" 'systemd-run --user --scope --quiet -p MemoryMax=24G cargo nextest run -p app'
+allow "systemd-run --scope gives the build its own memory-capped scope" 'systemd-run --user --scope --quiet -p MemoryMax=8G cargo nextest run -p app'
 DBOX_LANE=builder feed 'cargo build --release'
 check "the reason names the lane and points at CI" "1|1" "$(grep -c 'builder' <<<"$err")|$(grep -c 'No builds on this host, use CI' <<<"$err")"
-check "the reason does not point at a host build" "0|0|0" "$(grep -c 'new-window' <<<"$err")|$(grep -c 'guarded-build.sh' <<<"$err")|$(grep -c 'hostrelay' <<<"$err")"
+check "the reason does not point at a host build" "0|0|0" "$(grep -c 'new-window' <<<"$err")|$(grep -c 'guarded-build.sh' <<<"$err")|$(grep -c 'build-relay' <<<"$err")"
 
 # --- not a compile, or not run in the sandbox ---
 allow "cargo metadata" 'cargo metadata --format-version 1'
@@ -105,7 +105,7 @@ check "an unterminated quote never crashes (exit 0 or 2)" yes "$([ "$rc" = 0 ] |
 
 # --- the capped form (--jobs <= 2 + a disk target dir) is no longer allowed: no builds on this host at all ---
 D=/home/user/.cache/cargo-target/builder
-refuse "test with --jobs 2 and a disk target dir" "cargo test --jobs 2 --target-dir $D --lib index_speed_tests"
+refuse "test with --jobs 2 and a disk target dir" "cargo test --jobs 2 --target-dir $D --lib parser_tests"
 refuse "build with -j1 and a disk target dir" "cargo build -j1 --target-dir $D"
 refuse "check with -j 2" "cargo check -j 2 --target-dir $D"
 refuse "clippy with --jobs=1 and --target-dir=" "cargo clippy --jobs=1 --target-dir=$D"

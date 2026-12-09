@@ -103,10 +103,10 @@ watching; empty_box; mail 1.from-ci.msg '60 seconds ago' ack
 stop; check "an old ack: the turn ends" 0 "$rc"
 watching; empty_box; mail 1.from-ci.msg '60 seconds ago' fyi
 stop; check "an old fyi (claude-bus send --fyi): the turn ends" 0 "$rc"
-watching; empty_box; mkdir --parents "$CLAUDE_BUS_ROOT/quiet-senders"; printf 'stuck-pr-watch\n' > "$CLAUDE_BUS_ROOT/quiet-senders/tl-ci"
-mail 1.from-stuck-pr-watch.msg '60 seconds ago' msg
+watching; empty_box; mkdir --parents "$CLAUDE_BUS_ROOT/quiet-senders"; printf 'stuck-job-watch\n' > "$CLAUDE_BUS_ROOT/quiet-senders/tl-ci"
+mail 1.from-stuck-job-watch.msg '60 seconds ago' msg
 stop; check "old mail from a quiet sender: the turn ends" 0 "$rc"
-mail 2.from-stuck-pr.msg '60 seconds ago' msg
+mail 2.from-stuck-job.msg '60 seconds ago' msg
 stop; check "a sender that only starts like a quiet one still refuses" 2 "$rc"
 rm -f "$CLAUDE_BUS_ROOT/quiet-senders/tl-ci"
 watching; empty_box; printf 'x' > "$box/1.from-ci.msg.tmp"; touch --date='60 seconds ago' "$box/1.from-ci.msg.tmp"
@@ -147,7 +147,7 @@ clear_procs; empty_box
 
 # A 30-min Monitor costs an expiry wake every 30 min, so a lane arms a background once-watch. SBW_ONCE_WATCH names a
 # lane's own wrapper when it has one.
-once='BUS_WATCH_ONCE=1 bash /opt/x/lead-bus-monitor.sh'
+once='BUS_WATCH_ONCE=1 bash /opt/x/my-watch.sh'
 printf '# lane\tcommand\nlead\t%s\n' "$once" > "$t/once.tsv"
 export SBW_ONCE_WATCH=$t/once.tsv
 mkdir --parents "$CLAUDE_BUS_ROOT/inbox/lead"

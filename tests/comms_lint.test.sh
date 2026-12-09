@@ -22,7 +22,7 @@ lint() { out=$(printf '%s' "$1" | python3 -I "$script" 2>&1); rc=$?; }
 clean() { lint "$2"; check "clean: $1" "0|" "$rc|$out"; }
 flags() { lint "$2"; check "flags: $1" "1|yes" "$rc|$(grep --quiet "^$3:" <<<"$out" && echo yes || echo no)"; }
 
-GOOD=$'#1170 engine stage passed on the 12Gi pod, peak 8.8 GiB from Prometheus.\nOK to merge?'
+GOOD=$'#41 build stage passed on the 4Gi pod, peak 2.5 GiB from Grafana.\nOK to merge?'
 clean "a short sourced post with a last-line ask" "$GOOD"
 flags "a post over the word limit" "Stage passed from the console. $(printf 'word %.0s' $(seq 120))" brief
 flags "a post over the line limit" "$(printf 'point %s\n' 1 2 3 4 5 6 7 8 9)" brief
@@ -34,7 +34,7 @@ clean "a source on line 1 covers the numbers under it" $'Result from the Jenkins
 flags "an evidence label" 'Peak 8.8 GiB (MEASURED).' encapsulated
 flags "a lane name from the internal-words file" 'ops ran the re-read; triage agrees.' encapsulated
 flags "maybe is a hedge" 'Maybe the cache.' verified
-flags "a board id shape from the internal-words file" 'Tracked as T6309.' encapsulated
+flags "a board id shape from the internal-words file" 'Tracked as T1234.' encapsulated
 clean "a unit after a number is not the lane of the same name" 'It timed out after 30 min in the console.'
 flags "the lane of the same name alone is internal" 'min agrees.' encapsulated
 flags "a greeting opener" 'Hi Sam, the stage passed.' effective

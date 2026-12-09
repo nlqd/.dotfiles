@@ -127,7 +127,7 @@ def scan(s, bodies=None):
             tokens.append(c)
             i += 1
         elif s.startswith("<<<", i):
-            # A here-string, not a heredoc: skipping only its first < let the next two open a heredoc (11-02).
+            # A here-string, not a heredoc: skipping only its first < let the next two open a heredoc.
             cur.extend(("<", False) for _ in range(3))
             i += 3
         elif s.startswith("<<", i):

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # guard-header-token.test.sh: pins guard-header-token.py, the PreToolUse hook that keeps tokens out of argv headers.
-# Why: a CircleCI token went on curl's argv as -H "Circle-Token: $T", visible in ps to the whole sandbox.
+# Why: a CI token went on curl's argv as -H "Ci-Token: $T", visible in ps to the whole sandbox.
 # No side effects: the hook only reads its stdin and the temp scripts written here; every token is fake.
 # Run: bash tests/guard-header-token.test.sh [--script FILE] | --list
 set -uo pipefail
@@ -18,7 +18,7 @@ feed() { err=$(jq --null-input --arg c "$1" '{hook_event_name:"PreToolUse",tool_
 refuse() { feed "$2"; check "refuse: $1" 2 "$rc"; }
 allow() { feed "$2"; check "allow: $1" 0 "$rc"; }
 
-refuse "Circle-Token header from a variable (the 16:2x case)" 'curl --silent --header "Circle-Token: $T" https://circleci.com/api/v2/me'
+refuse "Circle-Token header from a variable" 'curl --silent --header "Circle-Token: $T" https://circleci.com/api/v2/me'
 refuse "Circle-Token with -H" 'curl -H "Circle-Token: abc123" https://circleci.com/api/v2/me'
 refuse "--header= form" 'curl --header="Circle-Token: $T" https://x'
 refuse "-H with the value attached" 'curl "-HCircle-Token: $T" https://x'
@@ -78,11 +78,11 @@ allow "-H @file whose path has a colon" 'curl -H @/tmp/auth:headers https://x'
 sd=$(mktemp --directory)
 trap 'rm -f "$GUARD_HEADER_TOKEN_LOG"; rm -rf "$sd"' EXIT
 cat > "$sd/burst.sh" <<'FIXTURE'
-# fixture: counts log lines from a local Loki; the token is fake
-LOKI_BEARER_TOKEN=fake-not-a-real-token-0000
-LB=http://127.0.0.1:3100; AUTH="Authorization: Bearer ${LOKI_BEARER_TOKEN}"
-q(){ curl -sS -m 30 -G "$LB/loki/api/v1/query" -H "$AUTH" --data-urlencode "query=$1"; }
-q 'sum(count_over_time({app="web"} [5m]))' | jq -r '.data.result[0].value[1]'
+# fixture: counts rows from a local service; the token is fake
+SVC_BEARER_TOKEN=fake-not-a-real-token-0000
+SB=http://127.0.0.1:8080; AUTH="Authorization: Bearer ${SVC_BEARER_TOKEN}"
+q(){ curl -sS -m 30 -G "$SB/api/v1/query" -H "$AUTH" --data-urlencode "query=$1"; }
+q 'count(rows{app="web"})' | jq -r '.data.result[0].value[1]'
 echo DONE
 FIXTURE
 printf '#!/usr/bin/env bash\ncurl --silent https://example.com\n' > "$sd/clean.sh"

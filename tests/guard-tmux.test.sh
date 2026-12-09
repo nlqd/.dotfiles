@@ -47,24 +47,24 @@ mywin	work:2.1	vim
 %memainx	mainx:1.1	claude
 %mainvim	main:1.2	vim
 %node	agents:5.3	node
-cw:thread-draft-due	cw:1.1	bash	stuck-pr-watch
-cw:thread-draft-due.1	cw:1.1	bash	stuck-pr-watch
-cw:stuck	cw:1.1	bash	stuck-pr-watch
-cw:stuck-pr-watch	cw:1.1	bash	stuck-pr-watch
-cw:stuck-pr-watch.1	cw:1.1	bash	stuck-pr-watch
-cw:1	cw:1.1	bash	stuck-pr-watch
-cw:1.1	cw:1.1	bash	stuck-pr-watch
-cw:!	cw:1.1	bash	stuck-pr-watch
-cw:@7	cw:1.1	bash	stuck-pr-watch
+cw:draft-reply-due	cw:1.1	bash	stuck-job-watch
+cw:draft-reply-due.1	cw:1.1	bash	stuck-job-watch
+cw:stuck	cw:1.1	bash	stuck-job-watch
+cw:stuck-job-watch	cw:1.1	bash	stuck-job-watch
+cw:stuck-job-watch.1	cw:1.1	bash	stuck-job-watch
+cw:1	cw:1.1	bash	stuck-job-watch
+cw:1.1	cw:1.1	bash	stuck-job-watch
+cw:!	cw:1.1	bash	stuck-job-watch
+cw:@7	cw:1.1	bash	stuck-job-watch
 cw:a.b	cw:3.1	bash	a.b
-claude:1	claude-watchers:1.1	bash	stuck-pr-watch
-claude-watchers:1	claude-watchers:1.1	bash	stuck-pr-watch
-=cw:=stuck-pr-watch	cw:1.1	bash	stuck-pr-watch
-=cw:=stuck	cw:1.1	bash	stuck-pr-watch
-claude	claude-watchers:0.1	bash	first
-claude-watchers	claude-watchers:0.1	bash	first
-stuck	cw:1.1	bash	stuck-pr-watch
-stuck-pr-watch	cw:1.1	bash	stuck-pr-watch
+claude:1	claude-helpers:1.1	bash	stuck-job-watch
+claude-helpers:1	claude-helpers:1.1	bash	stuck-job-watch
+=cw:=stuck-job-watch	cw:1.1	bash	stuck-job-watch
+=cw:=stuck	cw:1.1	bash	stuck-job-watch
+claude	claude-helpers:0.1	bash	first
+claude-helpers	claude-helpers:0.1	bash	first
+stuck	cw:1.1	bash	stuck-job-watch
+stuck-job-watch	cw:1.1	bash	stuck-job-watch
 TABLE
 cat > "$t/fake-tmux" <<'FAKE'
 #!/usr/bin/env bash
@@ -148,27 +148,27 @@ refuse "reason starts with the guard name" "tmux send-keys -t %vim x" "Refused b
 # --- an agent once sent C-c to a window name that did not exist. Measured on tmux: display-message (the guard's
 # probe) answers a missing name with the ACTIVE window, send-keys fails on it, and a name PREFIX (window or session)
 # makes send-keys hit the longer name. The fake answers like display-message.
-refuse "send-keys to a window name that does not exist (tmux picks another window)" "tmux send-keys -t cw:thread-draft-due ls Enter" "not a window named 'thread-draft-due'"
-refuse "send-keys C-c to a missing window name" "tmux send-keys -t cw:thread-draft-due C-c"
-refuse "send-keys to a missing window name with a pane suffix" "tmux send-keys -t cw:thread-draft-due.1 ls Enter"
+refuse "send-keys to a window name that does not exist (tmux picks another window)" "tmux send-keys -t cw:draft-reply-due ls Enter" "not a window named 'draft-reply-due'"
+refuse "send-keys C-c to a missing window name" "tmux send-keys -t cw:draft-reply-due C-c"
+refuse "send-keys to a missing window name with a pane suffix" "tmux send-keys -t cw:draft-reply-due.1 ls Enter"
 refuse "send-keys to a window name prefix (tmux matches the longer name)" "tmux send-keys -t cw:stuck ls Enter"
-refuse "pipe-pane to a missing window name" "tmux pipe-pane -t cw:thread-draft-due 'cat >> /tmp/x'"
-allow "send-keys to the exact window name" "tmux send-keys -t cw:stuck-pr-watch ls Enter"
-allow "send-keys to the exact window name with a pane suffix" "tmux send-keys -t cw:stuck-pr-watch.1 ls Enter"
+refuse "pipe-pane to a missing window name" "tmux pipe-pane -t cw:draft-reply-due 'cat >> /tmp/x'"
+allow "send-keys to the exact window name" "tmux send-keys -t cw:stuck-job-watch ls Enter"
+allow "send-keys to the exact window name with a pane suffix" "tmux send-keys -t cw:stuck-job-watch.1 ls Enter"
 allow "send-keys by window index" "tmux send-keys -t cw:1 ls Enter"
 allow "send-keys by window index and pane" "tmux send-keys -t cw:1.1 ls Enter"
 allow "send-keys to a special window token" "tmux send-keys -t 'cw:!' ls Enter"
 allow "send-keys to a window id" "tmux send-keys -t cw:@7 ls Enter"
 allow "send-keys to an exact window name holding a dot" "tmux send-keys -t cw:a.b ls Enter"
 refuse "send-keys to a session name prefix (tmux matches the longer session)" "tmux send-keys -t claude:1 ls Enter" "not a session named 'claude'"
-allow "send-keys to the exact session name and index" "tmux send-keys -t claude-watchers:1 ls Enter"
-allow "send-keys in the =exact form" "tmux send-keys -t =cw:=stuck-pr-watch ls Enter"
+allow "send-keys to the exact session name and index" "tmux send-keys -t claude-helpers:1 ls Enter"
+allow "send-keys in the =exact form" "tmux send-keys -t =cw:=stuck-job-watch ls Enter"
 refuse "send-keys in the =exact form to a prefix" "tmux send-keys -t =cw:=stuck ls Enter"
-refuse "send-keys to a bare session prefix (claude hit claude-watchers, MEASURED)" "tmux send-keys -t claude ls Enter" "neither the session nor the window is named 'claude'"
+refuse "send-keys to a bare session prefix (claude would hit claude-helpers)" "tmux send-keys -t claude ls Enter" "neither the session nor the window is named 'claude'"
 refuse "send-keys to a bare window prefix" "tmux send-keys -t stuck ls Enter"
-allow "send-keys to a bare exact session name" "tmux send-keys -t claude-watchers ls Enter"
-allow "send-keys to a bare exact window name" "tmux send-keys -t stuck-pr-watch ls Enter"
-allow "capture-pane of a missing window name is a read, not refused here" "tmux capture-pane -p -t cw:thread-draft-due"
+allow "send-keys to a bare exact session name" "tmux send-keys -t claude-helpers ls Enter"
+allow "send-keys to a bare exact window name" "tmux send-keys -t stuck-job-watch ls Enter"
+allow "capture-pane of a missing window name is a read, not refused here" "tmux capture-pane -p -t cw:draft-reply-due"
 
 # --- capture-pane ---
 refuse "capture-pane of vim" "tmux capture-pane -p -t %vim"

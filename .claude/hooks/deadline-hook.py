@@ -54,7 +54,7 @@ SENDER = os.environ.get("TRACKER_SENDER") or LEAD
 OWED_PEER = f"{LEAD}-owes-{HUMAN or 'user'}"
 WHAT_CHARS = 60
 
-# A time only counts when it sits right after a due/by/deadline word: "10-21 16:25" in a header is not a deadline.
+# A time only counts when it sits right after a due/by/deadline word: "03-13 16:25" in a header is not a deadline.
 DEADLINE_RE = re.compile(r"\b(due|by|until|before|deadline)\b[:\s]+(?:(\d{2}-\d{2})[\sT]+)?([0-2]?\d:[0-5]\d)\b", re.I)
 # Quoted text is somebody else's older words ("... mail green by 23:30." quoted back): not this message's deadline.
 # An apostrophe inside a word (don't) never opens a quote.
@@ -438,7 +438,7 @@ def check_stale_binds():
             pass
 
 
-# A reviewer once read a sequence 40 min after it landed. Any lane's send-path of a `tier: reversible-host` sequence
+# A reviewer once read a sequence long after it landed. Any lane's send-path of a `tier: reversible-host` sequence
 # to the reviewer books a SEQ_REVIEW_MIN expect on the reviewer; the reviewer's next bus send naming the file closes it.
 SEQ_REVIEW_MIN = 10
 REVERSIBLE_HOST_RE = re.compile(r"^\s*tier:\s*reversible-host\b", re.I | re.M)

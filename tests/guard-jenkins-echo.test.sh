@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # guard-jenkins-echo.test.sh: pins guard-jenkins-echo.py, the PreToolUse hook that keeps Jenkins credentials out of
 # curl's printed URLs and headers.
-# Why (it happened twice): an authenticated curl printed %{redirect_url}; Jenkins put the admin user:password into the
+# Why: an authenticated curl printed %{redirect_url}; Jenkins put the admin user:password into the
 # Location URL, so the password landed in the transcript.
 # No side effects: the hook only reads its stdin; its refusal log is a temp file. Hosts are example.test names.
 # Run: bash tests/guard-jenkins-echo.test.sh                  .claude/hooks/guard-jenkins-echo.py
@@ -25,8 +25,8 @@ refuse() { feed "$2"; check "refuse: $1" 2 "$rc"; }
 allow() { feed "$2"; check "allow: $1" 0 "$rc"; }
 
 J=https://jenkins.example.test
-refuse "redirect_url after a Replay POST with a config (the first case)" "curl --silent --config \"\$cfg\" -X POST -o /dev/null -w '%{http_code} %{redirect_url}' $J/job/x/1/replay/run"
-refuse "redirect_url after a doDelete with -u (the second case)" "curl -s -u \"admin:\$P\" -X POST -w '%{redirect_url}\\n' $J/job/x/doDelete"
+refuse "redirect_url after a Replay POST with a config" "curl --silent --config \"\$cfg\" -X POST -o /dev/null -w '%{http_code} %{redirect_url}' $J/job/x/1/replay/run"
+refuse "redirect_url after a doDelete with -u" "curl -s -u \"admin:\$P\" -X POST -w '%{redirect_url}\\n' $J/job/x/doDelete"
 refuse "url_effective with -L" "curl -sL -K \"\$cfg\" --write-out '%{url_effective}' $J/job/x/"
 refuse "--write-out= form" "curl -K \"\$cfg\" --write-out='%{redirect_url}' $J/x"
 refuse "-w with the value attached" "curl -K \"\$cfg\" '-w%{redirect_url}' $J/x"
@@ -76,7 +76,7 @@ refuse "urle write-out" "curl -K \"\$cfg\" -w '%{urle.user}' $J/x"
 refuse "a line the tokenizer cannot read" "curl -K \"\$cfg\" -i $J/x; echo \$'don\\'t'"
 refuse "a substitution the tokenizer cannot read, then a leak" "n=\$(printf \"%s\" \")\"); curl -K \"\$cfg\" -i $J/x"
 refuse "\$(curl) in double quotes after an apostrophe" "echo \"it's here: \$(curl -s -K \\\"\$cfg\\\" -i $J/x)\""
-refuse "the first case's shape with an unreadable tail" "curl --silent --config \"\$cfg\" -X POST -o /dev/null -w '%{http_code} %{redirect_url}' $J/job/x/1/replay/run; echo \$'don\\'t'"
+refuse "the Replay POST shape with an unreadable tail" "curl --silent --config \"\$cfg\" -X POST -o /dev/null -w '%{http_code} %{redirect_url}' $J/job/x/1/replay/run; echo \$'don\\'t'"
 refuse "after cd and timeout" "cd /tmp && timeout 30 curl -K \"\$cfg\" -i $J/x"
 refuse "run by kubectl exec" "kubectl --context ci exec deploy/jenkins -- curl -u \"admin:\$P\" -i http://jenkins:8080/x"
 refuse "run by ssh as one quoted word" "ssh buildhost 'curl -u \"admin:\$P\" -i http://jenkins.local/x'"
@@ -97,7 +97,7 @@ allow "an Accept header" "curl -H 'Accept: application/json' -K \"\$cfg\" -o /de
 allow "the words in a commit message" "git commit --message 'never print curl -w %{redirect_url} -i from jenkins.example.test with -u'"
 allow "the words in a grep" "grep --recursive 'redirect_url' scripts/jenkins/"
 allow "a heredoc body" $'cat <<\'EOF\'\ncurl -i -u "admin:$P" https://jenkins.example.test/x\nEOF'
-allow "a \$(curl) example in a quoted heredoc body (a replayed false refusal)" $'python3 -I - <<\'EOF\'\nnew = "loc=\\"$(curl -s -K \\"$cfg\\" -w \'%{redirect_url}\' https://jenkins.example.test/x)\\""\nEOF\ntimeout 120 bash t.sh'
+allow "a \$(curl) example in a quoted heredoc body (prose, not a run)" $'python3 -I - <<\'EOF\'\nnew = "loc=\\"$(curl -s -K \\"$cfg\\" -w \'%{redirect_url}\' https://jenkins.example.test/x)\\""\nEOF\ntimeout 120 bash t.sh'
 allow "a double-quoted apostrophe does not open a quote" "echo \"it's ok\"; curl -s -o /dev/null -w '%{http_code}' $J/login"
 allow "curl as a grep argument" "grep curl -inr ops/jenkins/"
 allow "anonymous -i with an ssh git@ URL in the data" "curl -si -d 'repo=ssh://git@github.com/o/jenkins-lib.git' https://example.com/hook"
@@ -123,8 +123,8 @@ check "allow: bad stdin" 0 "$rc"
 err=$(jq --null-input --arg c "curl -K c -i $J/x" '{tool_name:"Bash",tool_input:{command:$c}}' | GUARD_ZSH_PATH=/nonexistent python3 -I "$script" 2>&1 >/dev/null); rc=$?
 check "allow: tokenizer missing" 0 "$rc"
 
-# A user value with no colon makes curl prompt for the password and echo the user part, which has been a bare token
-# (a Jenkins -K file) and a whole basic-auth pair (a -u to a staging host). Any host.
+# A user value with no colon makes curl prompt for the password and echo the user part, which can be a bare token
+# (in a -K file) or a whole basic-auth pair (in a -u). Any host.
 d=$t/curlrc; mkdir "$d"
 printf 'user = "SECRETVALUE9"\n' > "$d/token-only.curlrc"
 printf 'user = "admin:SECRETVALUE9"\n' > "$d/pair.curlrc"

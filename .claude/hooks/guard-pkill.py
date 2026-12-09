@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse hook for Bash: preview and confirm before a kill-by-pattern runs.
 
-Why: on 10-20 a test ran `pkill -f ""` on the host and SIGTERMed every process of the user.
+Why: a test once ran `pkill -f ""` on the host and SIGTERMed every process of the user.
 pkill is useful, so it is not banned. For pkill -f/--full, killall, and pgrep -f piped or
 substituted into kill, the hook runs the read-only match itself, drops the caller and its
 ancestors, refuses once and prints "would terminate N: ...". The caller re-runs the same

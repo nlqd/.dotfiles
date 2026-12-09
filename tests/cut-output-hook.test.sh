@@ -26,7 +26,7 @@ warn() { printf "cut-output: %s piped to %s %s returned exactly %s lines, so mor
 fires() { run "$2" "$3"; check "$1" "$4" "$(ctx)"; }   # fires <name> <command> <lines> <wanted warning>
 silent() { run "$2" "$3"; check "$1" "|" "$out|$(ctx)"; }   # silent <name> <command> <lines>
 
-# --- heredoc bodies are text, not shell (found by replaying real commands: a python heredoc with 'rg ... | head -8' inside fired) ---
+# --- heredoc bodies are text, not shell (a python heredoc with 'rg ... | head -8' inside must not fire) ---
 printf -v hd1 '%s\n' "python3 - <<'EOF'" 'print("x")' 'rg foo | head -n 3' 'EOF'
 silent "a probe | head inside a heredoc body is ignored" "$hd1" 3
 printf -v hd2 '%s\n' "cat <<EOF >/dev/null" 'body line' 'EOF' 'rg foo | head -n 3'

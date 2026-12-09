@@ -2,8 +2,8 @@
 """guard-fg-wait.py: PreToolUse hook for Bash. Refuses a foreground call with a timeout over 240 s inside a lane.
 
 Why: while a lane sits in a long foreground call it cannot drain its claude-bus inbox, and the bus backstop fires at
-about 250 s of silence. One lane took 17 backstops in a day from 152 such calls; a Stop hook runs only at turn end and
-never sees them. A background call (or Monitor with an until-loop) wakes the lane when it ends instead.
+about 250 s of silence. A lane in a run of such calls takes backstop after backstop; a Stop hook runs only at turn end
+and never sees them. A background call (or Monitor with an until-loop) wakes the lane when it ends instead.
 
 Refused: tool_input.timeout above 240000 ms without run_in_background, when DBOX_LANE is set. Subagents (agent_id in
 the payload) are exempt: they do not hold the lane's turn open in the background, and in the foreground the parent's

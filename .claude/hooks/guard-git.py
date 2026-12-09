@@ -10,12 +10,13 @@ Also refuses setting core.hooksPath (`git -c` or `git config`), which skips the 
 GIT_CONFIG_* pass (no lane does that by habit). Known miss: `cd <repo> && git push` from another
 cwd (the cd is not followed).
 
-Why: one lane's `rev-list --objects` and `git grep origin/dev` added hundreds of packs in a night. On a 20-blob test clone each added 20 packs; checkout batches into one. A lane-wide GIT_NO_LAZY_FETCH=1 was the
+Why: `rev-list --objects` and `git grep origin/dev` add one pack per missing blob, so a clone piles up packs fast;
+checkout batches into one. A lane-wide GIT_NO_LAZY_FETCH=1 was the
 first idea, but it also fails checkout and diff of every freshly fetched branch.
 
 `git grep` takes every word between the pattern and `--` as a tree (a path needs `--`); HEAD is checked out, so it is
-allowed. A pathspec after `--` narrows the fetch to blobs that differ from the local ones, which is cheap: 67 such greps
-in one session added no runaway. Every path must narrow: ".", ":" magic (excludes) and a glob as the first
+allowed. A pathspec after `--` narrows the fetch to blobs that differ from the local ones, which is cheap and did not
+pile up packs. Every path must narrow: ".", ":" magic (excludes) and a glob as the first
 character (`*.py`, `./?x`) leave the tree whole, even next to a narrow path. Allowed: GIT_NO_LAZY_FETCH=1 anywhere in the command (VAR=, export) or `git --no-lazy-fetch`, which fails fast
 instead of fetching; host sessions (no DBOX_LANE). `bash -c '...'` is checked inside. Tokenizing is guard-zsh.py's
 (GUARD_ZSH_PATH, default next to this file). Exit 2 + stderr refuses; errors allow.
@@ -185,7 +186,7 @@ def shape_of(command):
 
 def refuse_lazy_fetch(found):
     sys.stderr.write(f"Refused by guard-git: {found}, and in a blob:none clone each missing object is fetched as "
-                     f"its own pack (hundreds of packs in one night, once). Instead: "
+                     f"its own pack, so packs pile up fast. Instead: "
                      f"grep the checked-out tree (`git grep <pat> -- <path>`), add --missing=allow-promisor to "
                      f"rev-list, give log -S a pathspec (`-- <path>`), or prefix GIT_NO_LAZY_FETCH=1 to run it as is "
                      f"and fail fast if objects are missing. For a file's history, `git log --oneline -- <path>` "

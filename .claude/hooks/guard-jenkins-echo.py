@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """guard-jenkins-echo.py: PreToolUse hook for Bash. Refuses an authenticated curl to Jenkins that prints URLs or headers.
 
-Why (it happened twice): an authenticated curl printed %{redirect_url}; Jenkins put the admin user:password in the
+Why: an authenticated curl printed %{redirect_url}; Jenkins put the admin user:password in the
 Location URL, so the password landed in the transcript. -i, -I, -D and -v print the same Location
 header (and -v the Authorization header too).
 
@@ -21,8 +21,8 @@ python/requests, http/xh, a heredoc or here-string fed to a shell, tmux/docker r
 held in variables, arrays or functions, write-out or credentials set inside the -K file, and a line that reaches Jenkins
 with no "jenkins" in it. A $(...) inside single quotes (prose) is refused: reword or use a quoted heredoc.
 Also, for any host: a curl whose -u/--user value, or the user line of its -K/--config file, has no ":password"
-part. curl then prompts for the password and echoes the user part, which has been a bare token in one case and the whole
-basic-auth pair in another. A -u held in a $variable and a -K file that cannot be read here are allowed.
+part. curl then prompts for the password and echoes the user part, which can be a bare token or the whole basic-auth
+pair. A -u held in a $variable and a -K file that cannot be read here are allowed.
 Each refusal appends one line (time, lane, option; never the command) to GUARD_JENKINS_ECHO_LOG, default
 ~/.cache/claude-bus/guard-jenkins-echo.log.
 Command parsing is guard-header-token.py's (GUARD_HEADER_TOKEN_PATH), tokenizing is guard-zsh.py's (GUARD_ZSH_PATH);

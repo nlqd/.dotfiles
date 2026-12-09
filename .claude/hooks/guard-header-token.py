@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """guard-header-token.py: PreToolUse hook for Bash. Refuses a secret passed as an HTTP header on a command line.
 
-Why: a CircleCI token went on curl's argv as -H "Circle-Token: $T". Anything on argv is readable in
+Why: a CI token went on curl's argv as -H "Ci-Token: $T". Anything on argv is readable in
 ps by every process in the sandbox, and lands in shell history and transcripts. The fix is a 0600 curl config file.
 
 Refused in every session, lane or host: curl, wget and `gh api` with -H/--header (also -H<value>,
@@ -12,11 +12,11 @@ VAR=, env, timeout, xargs, sudo, watch, stdbuf, inside `bash/sh/zsh -c '...'`, i
 double quotes), and as the command an argument runs (kubectl exec -- curl, ssh host 'curl ...').
 Allowed: other headers (Accept, Idempotency-Key), -H @file, `gh pr create -H <branch>`, the words inside quotes, comments
 or heredoc bodies, printf writing the config file (a builtin, never on argv).
-Script files (a `bash <script>.sh` once sent a bearer token on curl argv and was allowed): a script run by
+Script files (a `bash <script>.sh` can send a bearer token on curl argv unseen): a script run by
 bash/sh/zsh/dash <file>, source <file>, . <file>, or by path (./x.sh, /abs/x) is read and checked the same way, two
 levels deep, up to SCRIPT_MAX_BYTES; relative paths resolve against the hook's cwd and any earlier `cd`.
 GUARD_HEADER_TOKEN_SCRIPTS=refuse refuses a script hit; the default, warn, allows it with a systemMessage, because
-128 host scripts put tokens on argv when this shipped and refusing would stop them all at once.
+many existing host scripts put tokens on argv and refusing would stop them all at once.
 Inside a script, a quoted string is read as a command only when ssh, kubectl, docker or eval runs it, so test
 fixtures and echo text pass; comments, single quotes and quoted heredoc bodies are not searched for $(...).
 Not caught: a whole header held in a variable (-H "$H") unless the script assigns it, a heredoc fed to a shell, python subprocess;

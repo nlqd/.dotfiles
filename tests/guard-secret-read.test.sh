@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # guard-secret-read.test.sh: pins guard-secret-read.py, the PreToolUse hook that refuses printing a secrets file to the
-# session. Why: a masking sed on a hosts password file assumed ":" or "=" separators; the file used spaces, so 15 host
+# session. Why: a masking sed on a hosts password file assumed ":" or "=" separators; the file used spaces, so the
 # passwords reached the transcript.
 # No side effects: fixtures live in a temp dir; the hook's log goes there too.
 # Run: bash tests/guard-secret-read.test.sh [--script FILE]
@@ -19,7 +19,7 @@ refused() { run "$2"; check "refused: $1" 2 "$rc"; }
 allowed() { run "$2"; check "allowed: $1" 0 "$rc"; }
 
 mkdir --parents "$t/work/sub" "$t/vault"
-printf 'director-01  developer  SECRETVALUE1\n' > "$t/vault/hosts-passwords.txt"
+printf 'host-a  admin  SECRETVALUE1\n' > "$t/vault/hosts-passwords.txt"
 printf '%s\n' "$t/vault/hosts-passwords.txt" > "$t/list"
 printf 'GH_TOKEN=SECRETVALUE2\n' > "$t/work/run.env"
 printf 'GH_TOKEN=SECRETVALUE3\n' > "$t/work/.env.local"
@@ -31,7 +31,7 @@ printf 'K=SECRETVALUE5\n' > "$t/work/.env"
 redact='python3 -I ~/bin/redact.py'
 pw=$t/vault/hosts-passwords.txt
 
-refused "the 15:47 shape: a masking sed on the hosts password file" "sed --regexp-extended 's/([:=]).*/\\1***/' $pw"
+refused "a [:=] masking sed on a space-separated password file" "sed --regexp-extended 's/([:=]).*/\\1***/' $pw"
 allowed "the same sed piped through redact.py" "sed --regexp-extended 's/([:=]).*/\\1***/' $pw | $redact"
 refused "cat of a .env" "cat run.env"
 refused "head of .env.local" "head --lines=3 .env.local"

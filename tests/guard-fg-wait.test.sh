@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # guard-fg-wait.test.sh: pins guard-fg-wait.py, the PreToolUse hook that refuses a long foreground Bash call inside a lane.
-# Why: a lane's bus wait went down 17 times in a day while it sat in 152 foreground calls of 120 s or more;
+# Why: a lane's bus wait kept going down while it sat in long foreground calls;
 # the Stop hook only runs at turn end, so it never saw them.
 # No side effects: the hook reads stdin; GUARD_FG_WAIT_LOG goes to a temp file.
 # Run: bash tests/guard-fg-wait.test.sh                  .claude/hooks/guard-fg-wait.py

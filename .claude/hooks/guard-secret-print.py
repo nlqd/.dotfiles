@@ -2,14 +2,14 @@
 """guard-secret-print.py: PreToolUse hook for Bash. Refuses a command that prints other processes' command lines or
 environments, unless that output goes through a masking filter named redact.py.
 
-Why: ps printed full args three times, and the context7 API key, which an MCP server takes on its command line, landed
-in transcripts, a sample file and a world-readable file. Every earlier fix was a rule.
+Why: ps printed full args, and an API key, which a server took on its command line, landed in transcripts and
+files on disk. Every earlier fix was a rule.
 
 Refused:
 - ps with -f/-F/-O (any cluster), a format naming args, cmd, command or %a (also PS_FORMAT=), or a dashless first word
   (aux, ax, x, a bare pid) unless it is a BSD o-format without e.
 - pgrep -a/--list-full, or -l with -f; pstree -a; systemctl status; systemd-cgls; loginctl *-status; busybox ps.
-- kubectl logs or events (also get/describe events): a truncated ECR token once reached a local event.
+- kubectl logs or events (also get/describe events): a cloud registry token can reach an event.
 - any word naming /proc/.../cmdline or environ (also after <, with $(...) or a glob for the pid, task paths, $p/cmdline),
   find over /proc for them, and grep -r or rg on /proc.
 Found as the command, after cd/;/&&/groups/wrappers, inside bash -c, eval, $(...) and backticks, and in what a runner
@@ -18,7 +18,7 @@ Allowed: a later stage of the same pipeline runs redact.py as its command, with 
 (either leaves a raw copy on disk). Text in single quotes and quoted heredoc bodies is prose, except as a runner's script.
 Not caught: a script file that runs ps (a sampler script did), text piped into a shell, python/psutil, top -c,
 obfuscation (P=ps; $P aux), and printed URLs with a token in the query (a guard sees the command, not the log).
-- AWS account ids (4 prints in 2 days): kubectl get with a jsonpath, custom-columns or template naming
+- Cloud account ids (AWS): kubectl get with a jsonpath, custom-columns or template naming
   image, or json/yaml of a workload, pod or node, or wide of a workload (pods wide has no image column); logcli query
   and instant-query; curl or wget to a Loki /loki/api/ query or tail; aws sts get-caller-identity, aws ecr
   describe-repositories and describe-images. redact.py masks the ids too, so the fix is the same pipe.
@@ -334,7 +334,7 @@ def main():
     alive = os.environ.get("GUARD_ALIVE") or "pgrep --count"
     sys.stderr.write(
         f"Refused by guard-secret-print ({rule}): this prints other processes' command lines or environments, where "
-        f"tokens live (the context7 API key leaked this way three times). For liveness or counts use {alive} "
+        f"tokens live (an API key on a command line leaks this way). For liveness or counts use {alive} "
         f"PATTERN; for a list use ps -eo pid,rss,comm; for a cluster's logs or events, or anything else, pipe the "
         f"output through {redact}.\n")
     return 2

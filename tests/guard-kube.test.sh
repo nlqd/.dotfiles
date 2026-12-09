@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # guard-kube.test.sh: pins guard-kube.py, the PreToolUse hook that refuses kubectl/helm with no explicit cluster on
 # the same command line (--context, --kube-context, --kubeconfig, or a KUBECONFIG= assignment).
-# Why: a bare 'kubectl --namespace ci label secret ...' typed into a fresh shell goes wherever the default context
+# Why: a bare 'kubectl --namespace apps annotate pod ...' typed into a fresh shell goes wherever the default context
 # points, a production cluster included.
 # The guard runs nothing; this suite only feeds it hook JSON. No kubectl, helm or tmux is called.
 # Run: bash tests/guard-kube.test.sh                  .claude/hooks/guard-kube.py
@@ -26,9 +26,9 @@ refuse() { feed "$(bash_json "$2")"; check "refuse: $1" 2 "$rc"
 allow() { feed "$(bash_json "$2")"; check "allow: $1" "0/" "$rc/$(cat "$t/err")"; }
 raw() { feed "$2"; check "allow: $1" 0 "$rc"; }
 
-# --- the shape that started it ---
-refuse "an unpinned label typed via tmux send-keys" "tmux send-keys -t host 'kubectl --namespace ci label secret webhook-secret --overwrite scope=system' Enter"
-refuse "an unpinned label run directly" "kubectl --namespace ci label secret webhook-secret --overwrite scope=system"
+# --- the basic shape ---
+refuse "an unpinned label typed via tmux send-keys" "tmux send-keys -t host 'kubectl --namespace apps annotate pod web-0 --overwrite owner=team-a' Enter"
+refuse "an unpinned label run directly" "kubectl --namespace apps annotate pod web-0 --overwrite owner=team-a"
 refuse "reason names the tool and the fix" "kubectl get pods" "--context"
 refuse "reason starts with the guard name" "kubectl get pods" "Refused by guard-kube: "
 refuse "reason says the cluster must be named" "kubectl get pods" "must name its cluster"
@@ -71,7 +71,7 @@ refuse "config set-context changes the default" "kubectl config set-context --cu
 refuse "config delete-context" "kubectl config delete-context x"
 allow "config unset current-context removes the default (the safe direction)" "kubectl config unset current-context"
 
-# redirections are not arguments (a chained unset sent via send-keys was once refused)
+# redirections are not arguments (a chained unset sent via send-keys must pass)
 allow "config unset with stdout to a file" "kubectl config unset current-context > f"
 allow "config unset with 2>&1" "kubectl config unset current-context > f 2>&1"
 allow "config unset with &> and >>" "kubectl config unset current-context &> f; kubectl config unset current-context >> f"
@@ -95,7 +95,7 @@ allow "help" "kubectl help"
 allow "completion" "kubectl completion zsh"
 
 # --- helm ---
-refuse "helm upgrade with no context" "helm upgrade jenkins jenkins/jenkins -n ci"
+refuse "helm upgrade with no context" "helm upgrade myapp myrepo/myapp -n apps"
 refuse "helm list with no context" "helm list -A"
 allow "helm --kube-context" "helm --kube-context staging list -A"
 allow "helm --kube-context=" "helm list -A --kube-context=staging"
@@ -105,12 +105,12 @@ allow "helm version" "helm version"
 allow "helm template is local" "helm template x ./chart"
 allow "helm repo update is local" "helm repo update"
 allow "helm lint is local" "helm lint ./chart"
-allow "helm show values is local" "helm show values jenkins/jenkins"
+allow "helm show values is local" "helm show values myrepo/myapp"
 allow "helm --help" "helm upgrade --help"
 refuse "helm template --validate asks the cluster" "helm template x ./chart --validate"
 
 # --- aws eks update-kubeconfig writes ~/.kube/config and switches its current-context ---
-refuse "update-kubeconfig into the default file" "aws eks update-kubeconfig --region eu-west-2 --name prod-cluster --profile prod" "--kubeconfig"
+refuse "update-kubeconfig into the default file" "aws eks update-kubeconfig --region us-east-1 --name prod-cluster --profile prod" "--kubeconfig"
 refuse "update-kubeconfig after AWS_PROFILE=" "AWS_PROFILE=prod aws eks update-kubeconfig --name x"
 allow "update-kubeconfig into its own file" "aws eks update-kubeconfig --name x --kubeconfig ~/.kube/x.yaml"
 allow "update-kubeconfig --kubeconfig=" "aws eks update-kubeconfig --name x --kubeconfig=/k/x"
@@ -160,7 +160,7 @@ refuse "new-window running an unpinned command" "tmux new-window -d -n k 'kubect
 refuse "respawn-window running an unpinned command" "tmux respawn-window -k -t w 'kubectl get pods'"
 
 # --- review: bypasses ---
-refuse "-h after -- belongs to the container" "kubectl exec -n ci deploy/jenkins -- df -h"
+refuse "-h after -- belongs to the container" "kubectl exec -n apps deploy/myapp -- df -h"
 refuse "a pin flag after -- belongs to the container" "kubectl exec deploy/x -- tool --context k"
 allow "--help before -- is still help" "kubectl exec --help"
 refuse "command substitution inside double quotes" 'pods="$(kubectl get pods -o name)"'
@@ -190,8 +190,8 @@ allow "eval of other text" "eval \"echo hi\""
 refuse "KUBECONFIG pointed at the default file" "export KUBECONFIG=~/.kube/config; kubectl get pods"
 refuse "KUBECONFIG=\$HOME/.kube/config prefix" 'KUBECONFIG=$HOME/.kube/config kubectl get pods'
 refuse "--kubeconfig at the default file" "kubectl --kubeconfig $HOME/.kube/config get pods"
-refuse "stern" "stern -n ci jenkins"
-allow "stern pinned" "stern --context k -n ci jenkins"
+refuse "stern" "stern -n apps myapp"
+allow "stern pinned" "stern --context k -n apps myapp"
 refuse "kubectx switches the default" "kubectx prod-cluster"
 allow "kubectx with no args lists" "kubectx"
 refuse "unparsable text with kubectl fails closed" "echo \$'it\\'s'; kubectl get pods"
@@ -206,9 +206,9 @@ allow "assign then export KUBECONFIG" "KUBECONFIG=/k/c; export KUBECONFIG; kubec
 allow "helm registry login is local" "helm registry login ghcr.io"
 allow "kubectl plugin list is local" "kubectl plugin list"
 
-# --- secret reads: an agent once wrote a secret's .data to a file under the default umask ---
+# --- secret reads: a secret's .data written to a file under the default umask is readable by others ---
 K="kubectl --context k"
-refuse "secret: custom-columns .data into a file" "$K --namespace ns get secret registry-push --output custom-columns='NAME:.metadata.name,DATA:.data' > dh-ns.raw" "describe secret"
+refuse "secret: custom-columns .data into a file" "$K --namespace ns get secret app-creds --output custom-columns='NAME:.metadata.name,DATA:.data' > creds.raw" "describe secret"
 refuse "secret: -o yaml" "$K get secret x -o yaml"
 refuse "secret: -ojson glued" "$K get secrets -ojson"
 refuse "secret: --output=json" "$K get secret/x --output=json"

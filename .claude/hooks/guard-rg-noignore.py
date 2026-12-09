@@ -2,8 +2,8 @@
 """guard-rg-noignore.py: PreToolUse hook for Bash. Refuses an rg that turns off ignore files over a tree holding a
 secrets file, unless the secrets file is globbed out or rg prints names only.
 
-Why: `rg --no-ignore --line-number SMOKE_TEST_EMAIL .` from a repo root read a gitignored secrets file and printed
-two production passwords into the transcript. guard-secret-read leaves recursive searches alone on purpose (every rg
+Why: `rg --no-ignore --line-number SOME_SECRET_NAME .` from a repo root read a gitignored secrets file and printed
+secrets into the transcript. guard-secret-read leaves recursive searches alone on purpose (every rg
 over ~/dev would be refused); this guard covers only the --no-ignore case, where the ignore file was the one thing
 keeping the secrets file out.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """guard-cargo.py: PreToolUse hook for Bash. Refuses a compiling cargo command inside a sandbox lane.
 
-Why: an agent ran `cargo --jobs 8` in its memory-capped sandbox and was OOM-stopped twice. "No cargo in the sandbox"
+Why: an agent ran `cargo --jobs 8` in its memory-capped sandbox and was OOM-stopped. "No cargo in the sandbox"
 lived only in memory and in briefs, and a restart brief dropped it. Builds run on CI.
 
 Refused: cargo at command position (after `cd ... &&`, `;`, `|`, a subshell, braces, VAR=, env, timeout, nice, nohup, time,
@@ -116,7 +116,7 @@ def check(command, lane, tok):
         if sub in COMPILES and not (set(rest[rest.index(sub) + 1:]) and set(rest[rest.index(sub) + 1:]) <= INFO_ONLY):
             return (f"Refused by guard-cargo: `cargo {sub}` would compile in the {lane} sandbox. No builds on this host, use "
                     f"CI: push the branch and let its pipeline build and test it (local builds and full clones on this host "
-                    f"twice put its node under disk pressure, and an agent was OOM-stopped twice). "
+                    f"put its node under disk pressure, and a memory-capped sandbox gets OOM-stopped). "
                     f"Read-only cargo (metadata, tree, fmt, fetch, update, --version) is fine here.")
     return None
 

@@ -27,7 +27,7 @@ put() { local id; id=$(id_at "$4")
      "{from:\$f,to:\$to,id:\$id,kind:\$k,body:\$b,ref:\"\",session:\"s-\(\$f)\"} ${7:-}" \
      > "$CLAUDE_BUS_ROOT/$1/$2/$id.from-$3.msg"; }
 stop() { err=$(jq --null-input '{hook_event_name:"Stop",stop_hook_active:false}' | DBOX_LANE=tl-a python3 -I "$script" 2>&1 >/dev/null); rc=$?; }
-ASK="[path] /x/colima-seq.md
+ASK="[path] /x/appbox-seq.md
 note: review ask"
 
 reset; put log tl-a tl-b 15 path "$ASK"; stop
@@ -39,9 +39,9 @@ check "the refusal gives the fyi command with this lane" 1 "$(grep --count --fix
 check "the refusal says news goes in a normal send" 1 "$(grep --count 'news or a question goes in a normal send' <<<"$err")"
 check "the refusal is logged as unanswered" "stop-bus-watch refused: unanswered" "$(tail --lines=1 "$SBW_ERRORS" | cut --fields=4)"
 stop; check "the same message refuses only once" 0 "$rc"
-reset; put log tl-a tl-b 15 path "$ASK"; put inbox tl-b tl-a 5 msg "colima-seq OK"; stop
+reset; put log tl-a tl-b 15 path "$ASK"; put inbox tl-b tl-a 5 msg "appbox-seq OK"; stop
 check "a reply still in the peer's inbox clears it" 0 "$rc"
-reset; put log tl-a tl-b 15 path "$ASK"; put log tl-b tl-a 5 msg "colima-seq OK"; stop
+reset; put log tl-a tl-b 15 path "$ASK"; put log tl-b tl-a 5 msg "appbox-seq OK"; stop
 check "a reply the peer drained clears it" 0 "$rc"
 reset; put log tl-a tl-b 15 path "$ASK"; put inbox tl-b tl-a 5 fyi "noted"; stop
 check "an fyi \"noted\" reply clears it" 0 "$rc"
@@ -49,7 +49,7 @@ reset; put log tl-a tl-b 15 path "$ASK"; put log tl-b tl-a 14 ack ""; stop
 check "the automatic ack is not a reply" 2 "$rc"
 reset; put log tl-a tl-b 15 path "$ASK"; put log tl-b tl-a 20 msg "older note"; stop
 check "a send from before the ask is not a reply" 2 "$rc"
-reset; put log tl-a tl-b 15 path "$ASK"; put log tl-lead tl-a 5 msg "about colima"; stop
+reset; put log tl-a tl-b 15 path "$ASK"; put log tl-lead tl-a 5 msg "about appbox"; stop
 check "a send to someone else is not a reply" 2 "$rc"
 reset; put log tl-a tl-b 5 path "$ASK"; stop
 check "an ask under 10 min old: the turn ends" 0 "$rc"

@@ -2,7 +2,7 @@
 """guard-secret-read.py: PreToolUse hook for Bash. Refuses printing a secrets file to the session.
 
 Why: a masking sed on a hosts password file assumed ":" or "=" separators.
-The file used spaces, so 15 host passwords reached the transcript. A mask that fails open is worse than no mask.
+The file used spaces, so the passwords reached the transcript. A mask that fails open is worse than no mask.
 
 Refused: cat, sed, awk, grep, rg, head, tail, cut, diff, nl, tac, less, more, base64 or python on a secrets file, when the
 output of that pipeline reaches the session. Secrets files: *.env, .env and .env.* (not .example/.sample/.template),
@@ -260,7 +260,7 @@ def main():
     redact = os.environ.get("GUARD_REDACT") or "redact.py"
     sys.stderr.write(
         f"Refused by guard-secret-read: {reader} on {os.path.basename(path)} prints a secrets file into the session "
-        f"(a failed mask once printed 15 host passwords). Pipe it through {redact} (a masking filter), count with grep --count or wc, or "
+        f"(a mask that fails open prints the secrets). Pipe it through {redact} (a masking filter), count with grep --count or wc, or "
         f"write the part you need to a 0600 file and print only its line count.\n")
     return 2
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # guard-secret-print.test.sh: pins guard-secret-print.py, the PreToolUse hook that keeps other processes' command lines
 # and environments out of tool output.
-# Why: ps printed full args and the context7 API key landed in transcripts.
+# Why: ps printed full args and an API key landed in transcripts.
 # No side effects: the hook only reads its stdin.
 # Run: bash tests/guard-secret-print.test.sh [--script FILE]
 set -uo pipefail
@@ -52,7 +52,7 @@ refuse "redact.py before ps does not count" "$R < /dev/null; ps aux"
 # pgrep.
 refuse "pgrep -a" "pgrep -a node"
 refuse "pgrep -af" "pgrep -af mcp"
-refuse "pgrep -fl" "pgrep -fl context7"
+refuse "pgrep -fl" "pgrep -fl myserver"
 refuse "pgrep --list-full" "pgrep --list-full node"
 # /proc.
 refuse "tr < /proc/pid/cmdline" "tr '\\0' ' ' < /proc/1234/cmdline"
@@ -62,9 +62,9 @@ refuse "self environ" "xargs -0 -n1 < /proc/self/environ"
 refuse "a \$pid path" "cat /proc/\$pid/cmdline"
 
 # A tmux window that writes ps args to a file.
-refuse "a tmux runner string" "tmux new-window -d -t work -n index-ps \"ps -eo args > \$OUT/.host-procs-all.txt 2>&1\""
+refuse "a tmux runner string" "tmux new-window -d -t work -n procs \"ps -eo args > \$OUT/procs.txt 2>&1\""
 # Shapes a review found missing.
-refuse "proc path built with \$(...)" "cat /proc/\$(pgrep -f context7)/cmdline"
+refuse "proc path built with \$(...)" "cat /proc/\$(pgrep -f myserver)/cmdline"
 refuse "quoted proc path with \$(...)" "cat \"/proc/\$(pidof node)/environ\""
 refuse "proc path with backticks" "cat /proc/\`pidof node\`/cmdline"
 refuse "< glued to the proc path" "tr '\\0' ' ' </proc/1234/cmdline"
@@ -120,7 +120,7 @@ allow "ps -e" "ps -e"
 allow "BSD axo without args" "ps axo pid,rss,comm"
 allow "ps -u user -o pid" "ps -u alice -o pid,comm"
 allow "ps -C name -o pid" "ps -C node -o pid="
-allow "pgrep -f (pids only)" "pgrep -f context7"
+allow "pgrep -f (pids only)" "pgrep -f myserver"
 allow "pgrep -l (names only)" "pgrep -l node"
 allow "pgrep -c" "pgrep -cf node"
 allow "pgrep -u root -l" "pgrep -u root -l sshd"
@@ -160,12 +160,12 @@ allow "namespace named events" "$K --context x get pods -n events"
 allow "a configmap named events-config" "$K --context x get cm events-config"
 allow "raw path that is not logs or events" "$K --context x get --raw /api/v1/namespaces/x/pods"
 allow "a file named logs" "cat logs/a.txt"
-# AWS account ids reached lane output from image reads, Loki sample lines and aws reads.
+# Cloud account ids show up in image reads, Loki sample lines and aws reads.
 refuse "a pod image jsonpath" "$K --context x get pod a -o jsonpath='{.spec.containers[*].image}'"
 refuse "an image jsonpath with = and any resource" "$K get cronjob -o=jsonpath={..image}"
 refuse "custom-columns naming image" "$K get pods --output custom-columns=N:.metadata.name,I:.spec.containers[0].image"
 refuse "an attached -o go-template naming image" "$K get po '-ogo-template={{range .items}}{{.spec.containers}}{{end}}{{.image}}'"
-refuse "a DaemonSet as yaml" "$K -n kube-system get ds dns-path-probe -o yaml > /tmp/ds.yaml"
+refuse "a DaemonSet as yaml" "$K -n kube-system get ds example-ds -o yaml > /tmp/ds.yaml"
 refuse "a pod as json" "$K get pod/a --output=json"
 refuse "nodes as yaml list their images" "$K get nodes -o yaml"
 refuse "deployments wide print an IMAGES column" "$K get deploy -o wide"

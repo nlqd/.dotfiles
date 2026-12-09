@@ -25,7 +25,7 @@ HOME = os.path.expanduser("~")
 BUS_ROOT = os.environ.get("STALE_BINDS_BUS_ROOT") or os.environ.get("CLAUDE_BUS_ROOT") \
     or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "claude-bus")
 MARKERS = os.environ.get("STALE_BINDS_DIR", os.path.join(BUS_ROOT, "stale-binds"))
-BOUND = ["settings.json", "settings.local.json", "CLAUDE.md", "statusline-command.sh", "MY_WORKFLOW.md"]
+BOUND = ["settings.json", "settings.local.json", "CLAUDE.md", "statusline-command.sh", "NOTES.md"]
 SRC_DIR = os.environ.get("STALE_BINDS_SRC_DIR") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 FILES = os.environ.get("STALE_BINDS_FILES", "").split(":") if os.environ.get("STALE_BINDS_FILES") \
     else [os.path.join(SRC_DIR, f) for f in BOUND]

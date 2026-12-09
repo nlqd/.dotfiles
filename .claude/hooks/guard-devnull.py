@@ -3,7 +3,7 @@
 (comma-separated DBOX_LANE values; unset means off) it refuses throwing stderr away: in a command, or in a .sh file
 written under that lane's claude-bus dir (.../lanes/<lane>/).
 
-Why: one lane hid stderr 4 times in two days against a standing rule, and a hidden error is a failure nobody sees.
+Why: lanes hid stderr against a standing rule, and a hidden error is a failure nobody sees.
 Quoted text is NOT skipped: the redirection is as real inside "$(...)", ssh '...' or bash -c '...' as outside, and a
 review showed quote-stripping let those through. The cost is that a note merely mentioning it is refused too; reword it.
 stdout alone to /dev/null is fine, stderr stays visible. Exit 2 + stderr refuses; anything unexpected allows.

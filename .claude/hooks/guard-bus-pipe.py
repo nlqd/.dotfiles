@@ -23,7 +23,7 @@ SEND_VERBS = {"send", "send-path", "dispatch", "reply"}
 GREPS = {"grep", "rg"}
 SHELLS = {"bash", "sh", "zsh"}
 PIPES = {"|", "|&"}
-SENT_LINE = "sent 1796128887953795275-119891068 -> peer"
+SENT_LINE = "sent 1790000000333333333-123456789 -> peer"
 LOG = os.environ.get("GUARD_BUS_PIPE_LOG") or os.path.expanduser("~/.cache/claude-bus/guard-bus-pipe.tsv")
 
 
