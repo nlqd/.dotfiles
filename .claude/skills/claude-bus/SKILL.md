@@ -5,7 +5,7 @@ description: Use when one Claude session or process must message, hand off work 
 
 # claude-bus
 
-File-based mailbox for short messages between independent Claude sessions on one machine. The substitute for cross-session SendMessage, which is team-scoped and cannot reach a session it did not spawn. Script: `/home/dungngo/.claude/skills/claude-bus/claude-bus`. Mailboxes live under `$CLAUDE_BUS_ROOT` (default `~/.cache/claude-bus`).
+File-based mailbox for short messages between independent Claude sessions on one machine. The substitute for cross-session SendMessage, which is team-scoped and cannot reach a session it did not spawn. Script: `~/.claude/skills/claude-bus/claude-bus`. Mailboxes live under `$CLAUDE_BUS_ROOT` (default `~/.cache/claude-bus`).
 
 ## The one thing you cannot discover by running it
 
@@ -20,7 +20,7 @@ Monitor(description: "bus: real mail in <me> inbox", timeout_ms: 1800000,
         command: "bash ~/.claude/skills/claude-bus/bus-watch.sh <me>")
 ```
 
-It is edge-triggered so it never floods the too-many-events auto-stop: one line when a real (non-ack) message has sat undrained for 10 s, then quiet until you drain. Acks never wake you. On each event, `drain <me>` and act; no re-arm. The Claude Code build in use caps a Monitor at 30 minutes and has no persistent flag (10-15), so re-arm the same Monitor when its expiry notice arrives, and start it again after any restart or resume. The `wait`/`monitor` host commands below remain for non-Claude-Code processes and for cross-session liveness watching.
+It is edge-triggered so it never floods the too-many-events auto-stop: one line when a real (non-ack) message has sat undrained for 60 s, repeated every 3 minutes until you drain. Acks and `--fyi` messages never wake you. On each event, `drain <me>` and act; no re-arm. The Claude Code build in use caps a Monitor at 30 minutes and has no persistent flag (10-15), so re-arm the same Monitor when its expiry notice arrives, and start it again after any restart or resume. The `wait`/`monitor` host commands below remain for non-Claude-Code processes and for cross-session liveness watching.
 
 ## The one hard rule
 

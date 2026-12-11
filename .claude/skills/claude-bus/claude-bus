@@ -7,6 +7,8 @@
 #
 # send      -> atomically drops a SHORT message into the peer's inbox (write tmp + mv).
 # send-path -> drops a pointer to a file (validates it exists); the body stays on disk.
+#   --fyi    -> (first argument, or right after <peer> <from>) kind=fyi: news that needs no action now. bus-watch.sh does not
+#               wake the peer for it; it is drained with the next real message (a busy coordinator was woken hundreds of times a day).
 # wait      -> blocks on the inbox dir via entr(-d); exits when a new message lands.
 #              Run this with run_in_background so the harness re-invokes on arrival.
 # drain     -> prints and deletes all queued messages, oldest first.
@@ -24,14 +26,19 @@ BUS_ROOT="${CLAUDE_BUS_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-bus}"
 BUS_MAX="${CLAUDE_BUS_MAX:-1024}"   # max message body in bytes; bigger -> pass by path
 
 # Lane stamp. Every send gets lane (DBOX_LANE, "host" when unset) and trust (trust.conf by lane). No signature:
-# every lane runs as uid 1002 with ~/.cache read-write, so any lane could read every key and a sig would prove no
+# every lane runs as the same uid with ~/.cache read-write, so any lane could read every key and a sig would prove no
 # more than this stamp. The stamp catches mistakes (swapped args, a topic in the sender slot, Slack text relayed
 # with no label), not a hostile lane, which can set its own DBOX_LANE or hand-write a file.
 # Conf and log hang off the bus root, not the script dir (they survive the install over the skill copy), and a
 # test bus on a temp root never writes into the live verify log.
 TRUST_CONF="${CLAUDE_BUS_TRUST_CONF:-$BUS_ROOT/next/bus/trust.conf}"
 VERIFY_LOG="${CLAUDE_BUS_VERIFY_LOG:-$BUS_ROOT/next/bus/verify.jsonl}"
-LANE_DIRS="${CLAUDE_BUS_LANE_DIRS:-$HOME/.local/share/jenner-circle/oncall/lanes}"
+LANE_DIRS="${CLAUDE_BUS_LANE_DIRS:-$BUS_ROOT/lanes}"
+# Two optional lane checks, off until configured:
+# CLAUDE_BUS_SHARED_DIRS  colon-separated dirs every lane can read; a message naming a missing file there is refused.
+# route.conf              tab-separated "<wrong peer> <right peer> <word|word>"; work sent to the wrong peer is refused.
+SHARED_DIRS="${CLAUDE_BUS_SHARED_DIRS:-}"
+ROUTE_CONF="${CLAUDE_BUS_ROUTE_CONF:-$BUS_ROOT/route.conf}"
 VERIFY_MODE="${CLAUDE_BUS_VERIFY:-log}"
 # A typo must not change drains: anything unknown runs as log, which delivers and prints exactly as before.
 case "$VERIFY_MODE" in 0 | off | false) VERIFY_MODE=0 ;; log | on) ;; *) VERIFY_MODE=log ;; esac
@@ -58,7 +65,8 @@ oldest_msg() {
     f="$(basename -- "$f")"
     # skip-ack: the stale check must not count an unread ack (kind=ack, empty body): bus-watch.sh does not wake on acks, so
     # one sits unread until the next real drain and would raise 'stale' for nothing. A file jq cannot read counts.
-    if [ -n "${2:-}" ] && [ "$(jq -r '.kind // ""' "$dir/$f" 2>/dev/null)" = ack ]; then continue; fi
+    # fyi mail is skipped for the same reason: bus-watch.sh does not wake on it either.
+    if [ -n "${2:-}" ] && [[ "$(jq -r '.kind // ""' "$dir/$f" 2>/dev/null)" =~ ^(ack|fyi)$ ]]; then continue; fi
     if [ -z "$best" ] || [[ "$f" < "$best" ]]; then best="$f"; fi
   done
   printf '%s' "$best"
@@ -91,6 +99,12 @@ write_meta() {  # <name> <cgroup> <pid> <transcript> <wake>
 name_ok() { case "$1" in '' | *[!A-Za-z0-9_-]*) return 1 ;; esac; return 0; }
 id_ok()   { case "$1" in '' | *[!0-9-]*)        return 1 ;; esac; return 0; }
 valid_name() { name_ok "$1" || { printf 'claude-bus: invalid name: %s\n' "$1" >&2; exit 7; }; }
+# A flag where a lane name goes would make a lane called "--fyi", with an inbox nobody reads.
+no_late_flag() {
+  if [[ "$1" == -* || "$2" == -* ]]; then
+    printf 'claude-bus: --fyi goes first or right after the names: send [--fyi] <peer> <from> [--fyi] ...\n' >&2; exit 7
+  fi
+}
 valid_id()   { id_ok "$1"   || { printf 'claude-bus: invalid id: %s\n'   "$1" >&2; exit 7; }; }
 
 # id = nanosecond timestamp + random tiebreaker, so same-ns sends never collide.
@@ -106,9 +120,8 @@ check_size() {
 }
 
 # check_labels <from> <body> -- inside a lane, a line the lane itself sends with a size, rate, % or replica count must
-# say MEASURED, INFERRED or ESTIMATED. Why (kaizen 10-28): six measure rows in errors.tsv in one day. Durations are left
-# out: on 7 days of bus logs they made the false positives ~6.4% of agent messages, against ~0.6% without them
-# (MEASURED, kaizen-1028/number-lint). Scripts sending under their own name (expect, quota-pace) compute their numbers.
+# say MEASURED, INFERRED or ESTIMATED. Why: agents relayed guessed numbers as facts. Durations are left out: on a week of
+# bus logs they caused about ten times more false positives. Scripts sending under their own name compute their numbers.
 NUMBER_WITH_UNIT='(?<![\w.])~?\d+(?:\.\d+)?\s?(?:[kKMGT]i?B|[KMGT]i|%|replicas?)(?:/(?:s|sec|min|h))?(?![\w/])'
 check_labels() {
   [ -n "${DBOX_LANE:-}" ] && [ "$1" = "$DBOX_LANE" ] || return 0
@@ -127,12 +140,11 @@ check_labels() {
 }
 
 # check_clock <from> <body> -- inside a lane, a clock STAMP more than 1 min ahead of now is refused: "16:45 done" sent
-# at 16:09. Why (trail audit 10-28 F2): stamps written from guesswork, rows on 10-16, 10-22 x2, 10-28 x2. A stamp opens a
-# line ("16:45 ...", "mgr 16:45,") or follows a done-verb ("done at 16:45"); a time anywhere else is a plan ("your
-# 09:00", "21:45 read") and passes. Checking every time flagged 43 of 2768 agent messages in 7 days, nearly all plans;
-# stamps only, 38, nearly all real stamps ahead of the clock (MEASURED count, INFERRED verdicts, kaizen-1028/t2).
+# at 16:09. Why: agents wrote stamps from guesswork. A stamp opens a line ("16:45 ...", "lead 16:45,") or follows a
+# done-verb ("done at 16:45"); a time anywhere else is a plan ("your 09:00", "21:45 read") and passes. Checking every
+# time flagged nearly only plans; checking stamps flagged nearly only real stamps ahead of the clock.
 # Up to 3 h ahead, so a morning time sent in the afternoon reads as past. Times marked Z/UTC/GMT are left out.
-# The margin was 10 min until kaizen 10-29 F3: typed stamps 2 min ahead (sec, 16:55 written at 16:53) slipped through.
+# The margin is 1 min: with 10, typed stamps a couple of minutes ahead slipped through.
 CLOCK_STAMP_PL='
 my $now = $ENV{NOW_MIN};
 my $max = $ENV{MAX_AHEAD} || 180;
@@ -163,23 +175,60 @@ check_clock() {
   exit 3
 }
 
-# check_route <peer> <from> <body> -- inside a lane, knowledge-cluster work addressed to hcmc-ci is refused; ROUTE-OK
-# passes. Why (kaizen 10-30): such asks went to hcmc-ci 3 times on 10-30, the 5th repeat since 10-19; DN 10:21 put
-# Jenkins, ci-lang, Longhorn and jenkins-home on ci, and hcmc-ci keeps the hcmc-linux cluster and HCMC hosts.
-check_route() {
-  [ "$1" = hcmc-ci ] && [ -n "${DBOX_LANE:-}" ] && [ "$2" = "$DBOX_LANE" ] || return 0
-  grep --quiet --ignore-case --word-regexp --fixed-strings -- ROUTE-OK <<<"$3" && return 0
-  # a start-of-word match only: JENKINS_HOME, Jenkinsfile and ci-language name the cluster too
-  grep --quiet --ignore-case --extended-regexp -- '(^|[^[:alnum:]])(knowledge|ci-lang|jenkins|longhorn)' <<<"$3" || return 0
-  printf 'refused: knowledge cluster = ci (DN 10-30). Send this to ci; if it really is hcmc-ci work, add ROUTE-OK.\n' >&2
-  exit 3
+# in_dirs <abs> <dir:dir...> -- true when <abs> is in (or is) one of the colon-separated dirs.
+in_dirs() {
+  local d dirs
+  IFS=: read -r -a dirs <<<"$2"
+  for d in "${dirs[@]}"; do
+    d="${d%/}"
+    [ -n "$d" ] || continue
+    case "$1" in "$d"|"$d"/*) return 0 ;; esac
+  done
+  return 1
 }
 
-# fill_now <text> -- {now} in typed text becomes the send time, so a stamp never has to be typed (kaizen 10-29 F3).
+# check_paths <from> <body> -- inside a lane, a path under CLAUDE_BUS_SHARED_DIRS that does not exist is refused. Why: an
+# agent sent "the report is at <path>" in the same parallel batch as a Write that was then refused, so the file never
+# landed; send-path checks its own path, but nothing checked a path in the body. Templates (<lane>, *, {}, $VAR) pass,
+# and PATH-OK passes a file the sender will write later.
+check_paths() {
+  [ -n "$SHARED_DIRS" ] && [ -n "${DBOX_LANE:-}" ] && [ "$1" = "$DBOX_LANE" ] || return 0
+  grep --quiet --word-regexp --fixed-strings -- PATH-OK <<<"$2" && return 0
+  local p full
+  while IFS= read -r p; do
+    case "$p" in *'<'* | *'*'* | *'?'* | *'{'* | *'$'*) continue ;; esac
+    p="$(sed --regexp-extended 's/(:[0-9]+)+$//; s/[.,:;!]+$//' <<<"$p")"
+    full="${p/#\~/$HOME}"
+    in_dirs "$full" "$SHARED_DIRS" || continue
+    [ -e "$full" ] && continue
+    printf 'refused: %s does not exist. Write the file first and check the Write landed, then send; a file you will\nwrite later gets PATH-OK in the message.\n' "$p" >&2
+    exit 4
+  done < <(grep --only-matching --perl-regexp -- \
+    "(?<![\w.~/-])~?/[^\s'\"\`,;()\[\]>]+" <<<"$2" || true)
+}
+
+# check_route <peer> <from> <body> -- inside a lane, a message to <peer> that uses another peer's words (route.conf) is
+# refused; ROUTE-OK passes. Why: two lanes with similar names kept getting each other's work, and writing the rule down
+# did not stop it.
+check_route() {
+  [ -r "$ROUTE_CONF" ] && [ -n "${DBOX_LANE:-}" ] && [ "$2" = "$DBOX_LANE" ] || return 0
+  grep --quiet --ignore-case --word-regexp --fixed-strings -- ROUTE-OK <<<"$3" && return 0
+  local wrong right words
+  while IFS=$'\t' read -r wrong right words || [ -n "$wrong" ]; do
+    [ "$wrong" = "$1" ] && [ -n "$words" ] || continue
+    # a start-of-word match only, so "deploy" also catches "deployment" and DEPLOY_DIR
+    grep --quiet --ignore-case --extended-regexp -- "(^|[^[:alnum:]])($words)" <<<"$3" || continue
+    printf 'refused: this reads like work for %s (%s). Send it there; if it really is for %s, add ROUTE-OK.\n' \
+      "$right" "$words" "$1" >&2
+    exit 3
+  done < "$ROUTE_CONF"
+}
+
+# fill_now <text> -- {now} in typed text becomes the send time, so a stamp never has to be typed.
 # Typed text only: forwarded originals, alerts and paths are published as they are.
 fill_now() { printf '%s' "${1//\{now\}/$(date --date="@${CLAUDE_BUS_NOW:-$(date +%s)}" +%H:%M)}"; }
 
-# lint-clock [--max-ahead MIN] -- the same stamp rule for text on stdin, for hooks on files (kaizen 10-29 F3).
+# lint-clock [--max-ahead MIN] -- the same stamp rule for text on stdin, for hooks on files.
 # Exit 3 on a hit.
 cmd_lint_clock() {
   local max=180 now hit
@@ -198,9 +247,9 @@ cmd_lint_clock() {
 tip() { printf 'next: %s\n' "$*" >&2; }
 
 # check_sender <verb> <from> <peer> -- inside a sandbox lane (DBOX_LANE set) the sender must be that lane, or a service name
-# listed one per line in $BUS_ROOT/senders.allow (scripts such as remind-at.sh and expect.sh check send under their own
-# names from a lane). Why (kaizen 10-26): hcmc-ci ran `send hcmc-ci mgr ...` with the arguments swapped and mailed itself
-# "from mgr"; on 10-22 about 25 sends put a topic in the sender slot, so every ack went to an inbox nobody reads. Host
+# listed one per line in $BUS_ROOT/senders.allow (scripts such as expect.sh send under their own names from a lane).
+# Why: a lane ran `send build lead ...` with the arguments swapped and mailed itself "from lead", and others put a topic
+# in the sender slot, so every ack went to an inbox nobody reads. Host
 # scripts (no DBOX_LANE) and test buses (a root other than the live one, CLAUDE_BUS_LIVE_ROOT) are not checked. Every
 # refusal is also appended to $BUS_ROOT/log/sender-refused.tsv: a script that hides stderr is still found there.
 check_sender() {
@@ -250,7 +299,7 @@ publish() {
 # --- lane stamp + trust ---
 trust_rank() { case "$1" in low) echo 0 ;; high) echo 1 ;; human) echo 2 ;; *) echo -1 ;; esac; }
 min_trust() { if [ "$(trust_rank "$1")" -le "$(trust_rank "$2")" ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
-# Sender side fails closed (no conf, or a listed lane with a bad level: low), so a broken conf never lifts slackwatch.
+# Sender side fails closed (no conf, or a listed lane with a bad level: low), so a broken conf never lifts a low-trust lane.
 # Reader side without a conf cannot judge, so it takes the stamp as is rather than flag every message.
 conf_ok() { [ -r "$TRUST_CONF" ]; }
 policy_trust() {
@@ -259,8 +308,8 @@ policy_trust() {
   case "$t" in low | high | human) printf '%s' "$t" ;; '') printf high ;; *) printf low ;; esac
 }
 host_sender() { conf_ok && awk -v n="$1" '{ sub(/\r$/, "") } $1 == "host-sender" && $2 == n { f = 1 } END { exit !f }' "$TRUST_CONF"; }
-# policy_for <lane> <from> -- a host-sender line may carry its own level ("host-sender dn human": the ntfy bridge
-# runs on the host and cannot take DBOX_LANE=dn, which would put DN's phone text through the lane lints).
+# policy_for <lane> <from> -- a host-sender line may carry its own level ("host-sender user human": a phone
+# bridge runs on the host and cannot take DBOX_LANE=user, which would put the human's text through the lane lints).
 policy_for() {
   local t=""
   [ "$1" = host ] && conf_ok \
@@ -304,8 +353,8 @@ stamp() {
 }
 
 # path_allowed <lane> <canonical path> -- "path-allow <lane> <abs dir>" in trust.conf lets <lane> point at files
-# directly in <dir>, not below it: slackwatch's skill stages its files in the bus root, whose subdirs (cuo, inbox, next)
-# hold scripts and other lanes' mail.
+# directly in <dir>, not below it: a low-trust lane may stage its files in the bus root, whose subdirs (inbox, log) hold
+# other lanes' mail.
 path_allowed() {
   local d
   conf_ok || return 1
@@ -347,7 +396,8 @@ envelope_check() {
     else verdict=ok
     fi
   fi
-  [ "$kind" = path ] && [ "$eff" = low ] && pv="$(path_violation "$line" "$lane")"
+  # A send-path --fyi is still a path: low-trust lanes get the same path check.
+  { [ "$kind" = path ] || { [ "$kind" = fyi ] && [[ "$line" == "[path] "* ]]; }; } && [ "$eff" = low ] && pv="$(path_violation "$line" "$lane")"
   [ -n "$reader" ] && conf_ok && [ "$eff" = low ] && [ "$(trust_rank "$(policy_trust "$reader")")" -ge 1 ] && lh=true
   printf '%s\n' "$verdict$US$eff$US$lane$US$pv$US$lh$US$from$US$to$US$kind"
 }
@@ -371,9 +421,9 @@ drain_check() {
     verdict_json "$1" "$2" "$c" >> "$VERIFY_LOG" 2>/dev/null || true
   fi
   # A host from-mismatch is recorded, not dropped: host watchers mail under dozens of unlisted names and as the lane
-  # they serve (ci-watch/*.py send as ci), and check_sender already refuses a lane that sends as another name. Only a
+  # they serve (a CI watcher sends as the CI lane), and check_sender already refuses a lane that sends as another name. Only a
   # host send claiming a low lane is dropped, since it would carry that lane's text at host trust. The path and quote
-  # checks still apply: a host forward of slackwatch text is low trust.
+  # checks still apply: a host forward of a low-trust lane's text is low trust.
   [ "$VERIFY_MODE" = on ] && [ "$verdict" = from-mismatch ] && [ "$lane" = host ] \
     && [ "$(policy_trust "$from")" != low ] && verdict=ok
   if [ "$VERIFY_MODE" != on ]; then echo deliver
@@ -601,7 +651,7 @@ cmd_forward() {
   local id="${1:?usage: claude-bus forward <me> <id> <to> [note]}"; shift
   local to="${1:?usage: claude-bus forward <me> <id> <to> [note]}"; shift
   valid_name "$me"; valid_id "$id"; valid_name "$to"; check_sender forward "$me" "$to"
-  local note="$*"; check_size "$note"; check_labels "$me" "$note"; check_clock "$me" "$note"; note="$(fill_now "$note")"   # the composite may reach ~2x BUS_MAX by design
+  local note="$*"; check_size "$note"; check_labels "$me" "$note"; check_clock "$me" "$note"; check_paths "$me" "$note"; note="$(fill_now "$note")"   # the composite may reach ~2x BUS_MAX by design
   local src="" f
   for f in "$(log_dir "$me")/$id".from-*.msg; do [ -e "$f" ] && { src="$f"; break; }; done
   [ -n "$src" ] || { printf 'forward: no drained message %s in %s log\n' "$id" "$me" >&2; exit 6; }
@@ -614,47 +664,48 @@ cmd_forward() {
 }
 
 cmd_send() {
-  local peer="${1:?usage: claude-bus send <peer> <from> <msg...>}"; shift
+  local kind=msg
+  [ "${1:-}" = --fyi ] && { kind=fyi; shift; }
+  local peer="${1:?usage: claude-bus send [--fyi] <peer> <from> <msg...>}"; shift
   local from="${1:?usage: claude-bus send <peer> <from> <msg...>}"; shift
+  # After the names too: agents write it there ('<peer> <me> --fyi "noted"').
+  [ "${1:-}" = --fyi ] && { kind=fyi; shift; }
+  no_late_flag "$peer" "$from"
   valid_name "$peer"; valid_name "$from"; check_sender send "$from" "$peer"
-  local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; check_route "$peer" "$from" "$body"; body="$(fill_now "$body")"
+  local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; check_paths "$from" "$body"; check_route "$peer" "$from" "$body"; body="$(fill_now "$body")"
   local id; id="$(gen_id)"
-  publish "$peer" "$from" msg "$id" "$SEND_REF" "$body"
+  publish "$peer" "$from" "$kind" "$id" "$SEND_REF" "$body"
   printf 'sent %s -> %s\n' "$id" "$peer"
   tip "peer reads + auto-acks via 'claude-bus drain $peer'; their ack lands in '$from'"
 }
 
 # in_private_dir <abs>: true when <abs> is in (or is) a dir of CLAUDE_BUS_PRIVATE_DIRS (colon-separated, default /tmp).
-in_private_dir() {
-  local d dirs
-  IFS=: read -r -a dirs <<<"${CLAUDE_BUS_PRIVATE_DIRS:-/tmp}"
-  for d in "${dirs[@]}"; do
-    [ -n "$d" ] || continue
-    case "$1" in "$d"|"$d"/*) return 0 ;; esac
-  done
-  return 1
-}
+in_private_dir() { in_dirs "$1" "${CLAUDE_BUS_PRIVATE_DIRS:-/tmp}"; }
 
 # send-path <peer> <from> <path> [note...] -- send a pointer to a file, not its contents.
 cmd_send_path() {
-  local peer="${1:?usage: claude-bus send-path <peer> <from> <path> [note...]}"; shift
+  local kind=path
+  [ "${1:-}" = --fyi ] && { kind=fyi; shift; }
+  local peer="${1:?usage: claude-bus send-path [--fyi] <peer> <from> <path> [note...]}"; shift
   local from="${1:?usage: claude-bus send-path <peer> <from> <path> [note...]}"; shift
+  [ "${1:-}" = --fyi ] && { kind=fyi; shift; }
+  no_late_flag "$peer" "$from"
   local path="${1:?usage: claude-bus send-path <peer> <from> <path> [note...]}"; shift
   valid_name "$peer"; valid_name "$from"; check_sender send-path "$from" "$peer"
-  local note="$*"; check_size "$note"; check_labels "$from" "$note"; check_clock "$from" "$note"; check_route "$peer" "$from" "$note"; note="$(fill_now "$note")"
+  local note="$*"; check_size "$note"; check_labels "$from" "$note"; check_clock "$from" "$note"; check_paths "$from" "$note"; check_route "$peer" "$from" "$note"; note="$(fill_now "$note")"
   local abs
   if ! abs="$(realpath -e -- "$path" 2>/dev/null)"; then
     printf 'refused: path not found or unreadable: %s\n' "$path" >&2
     exit 4
   fi
-  # A lane's /tmp is its own sandbox tmpfs: the peer cannot open the path (kaizen 10-28, sent twice in two days).
+  # A lane's /tmp is its own sandbox tmpfs: the peer cannot open the path.
   if [ -n "${DBOX_LANE:-}" ] && in_private_dir "$abs"; then
-    printf 'refused: %s is in this sandbox'"'"'s private tmp; other lanes cannot read it. Copy it to a shared place first, e.g.\n  cp -- %q ~/.cache/oncall/ && claude-bus send-path %s %s ~/.cache/oncall/%s ...\n' \
-      "$abs" "$abs" "$peer" "$from" "$(basename -- "$abs")" >&2
+    printf 'refused: %s is in this sandbox'"'"'s private tmp; other lanes cannot read it. Copy it to a shared dir%s and send that path.\n' \
+      "$abs" "${SHARED_DIRS:+ (${SHARED_DIRS//:/, })}" >&2
     exit 4
   fi
   local id; id="$(gen_id)"
-  publish "$peer" "$from" path "$id" "" "$(printf '[path] %s\nnote: %s' "$abs" "$note")"
+  publish "$peer" "$from" "$kind" "$id" "" "$(printf '[path] %s\nnote: %s' "$abs" "$note")"
   printf 'sent %s -> %s\n' "$id" "$peer"
   tip "peer reads it via 'claude-bus drain $peer'"
 }
@@ -840,7 +891,7 @@ cmd_dispatch() {
   local peer="${1:?usage: claude-bus dispatch <peer> <from> <msg...>}"; shift
   local from="${1:?usage: claude-bus dispatch <peer> <from> <msg...>}"; shift
   valid_name "$peer"; valid_name "$from"; check_sender dispatch "$from" "$peer"
-  local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; check_route "$peer" "$from" "$body"; body="$(fill_now "$body")"
+  local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; check_paths "$from" "$body"; check_route "$peer" "$from" "$body"; body="$(fill_now "$body")"
   local id; id="$(gen_id)"
   publish "$peer" "$from" msg "$id" "$id" "$body"
   local pd; pd="$(pending_dir "$from")"; mkdir -p "$pd"
@@ -895,7 +946,7 @@ cmd_reply() {
   local kind="${1:?usage: claude-bus reply <orch> <from> <id> <kind> <msg...>}"; shift
   valid_name "$peer"; valid_name "$from"; valid_id "$ref"; check_sender reply "$from" "$peer"
   case "$kind" in progress | done | decision) ;; *) printf 'bad kind: %s\n' "$kind" >&2; exit 5 ;; esac
-  local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; body="$(fill_now "$body")"
+  local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; check_paths "$from" "$body"; body="$(fill_now "$body")"
   # unique message id; the caller's id is the task correlation (ref).
   publish "$peer" "$from" "$kind" "$(gen_id)" "$ref" "$body"
   printf 'replied %s -> %s\n' "$ref" "$peer"
@@ -1113,10 +1164,9 @@ cmd_monitor_tick() {
       # own and is never stored, so a hostile record cannot smuggle keystrokes either;
       # the worst it can buy is this fixed line typed into a pane it named. Bounded, or
       # a wedged tmux would silently starve every other watch this monitor holds.
-      # NOTE (expect review 11-20): this path types blind and logs "nudge" on tmux's exit code, not on delivery. A
+      # NOTE: this path types blind and logs "nudge" on tmux's exit code, not on delivery. A
       # pane in Claude Code's vim NORMAL mode runs the leading keys as commands ('b' word back, 'u' undo, 's' enters
-      # insert). No watch record has nudge:true and no wake.log exists, so it has never fired. TODO before enabling:
-      # reuse cuo/tmux-type.py's read-back (the native $CLAUDE_CODE_MESSAGING_SOCKET does not reach dbox lanes (private cc-socks per PID namespace)).
+      # insert). It has not been used in practice; before relying on --nudge, read the pane back to check the line landed.
       wmsg="bus wake: undrained mail — run: claude-bus drain $target"
       if timeout "$wto" tmux -S "$wsock" send-keys -t "$wpane" -l "$wmsg" >/dev/null 2>&1 \
         && timeout "$wto" tmux -S "$wsock" send-keys -t "$wpane" Enter >/dev/null 2>&1; then

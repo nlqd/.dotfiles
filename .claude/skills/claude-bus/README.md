@@ -325,6 +325,24 @@ ticks (one nudge can land mid-turn and be missed), stopping as soon as it drains
 exec is bounded by `CLAUDE_BUS_WAKE_TIMEOUT` and runs outside the watch lock, so a
 wedged tmux server cannot stall the tick and silently starve every other watch.
 
+### 8. Lane checks
+
+A lane is a sandboxed session with `DBOX_LANE` set to its bus name. What a lane sends under its own name is checked
+first, and a refusal says how to fix the message. Each rule exists because writing it in a prompt did not hold.
+
+- A number with a unit (a size, a rate, a percentage, a replica count) needs `MEASURED`, `INFERRED` or `ESTIMATED` on
+  the same line.
+- A clock stamp ahead of the real time is refused. Write `{now}` and the bus fills in the send time.
+- The sender must be the lane itself, or a name in `$CLAUDE_BUS_ROOT/senders.allow`.
+- With `CLAUDE_BUS_SHARED_DIRS` set (colon-separated), a path under those dirs must exist. `PATH-OK` in the message
+  passes a file that will be written later.
+- With a `route.conf` in the bus root, a message to one peer that uses another peer's words is refused. `ROUTE-OK`
+  passes it. Each line is tab-separated: wrong peer, right peer, words as a regex such as `deploy|release`.
+
+`send --fyi` marks news that needs no action now. `bus-watch.sh` does not wake the receiver for it, the stale check
+does not count it, and it is read with the next real message. `bus-watch.sh` logs each wake to
+`wake-log/<name>.tsv`, so you can count how often a session is woken and by whom.
+
 ## Data format
 
 Everything structured is JSON: the message envelope (`{from, to, ts, id, ref,
