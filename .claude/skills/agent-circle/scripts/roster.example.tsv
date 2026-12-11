@@ -1,0 +1,25 @@
+# agent-circle roster: one row per lane (a long-lived Claude Code session, or a worker per task).
+# Copy to roster.tsv next to the scripts, or point AGENT_CIRCLE_ROSTER at your copy.
+# Tab-separated. Lines starting with # are skipped; "#name<TAB>..." takes a lane off the roster and keeps its row.
+# Use - for an empty field.
+#
+# columns:
+#   1 lane      the lane's name. It is also its claude-bus inbox and the name it registers with `claude-bus init`,
+#               so the watchdog, the healthcheck and the lane all mean the same session by it.
+#   2 pane      tmux target of the lane's Claude pane, session:window.pane (session:window also works for one pane).
+#   3 kind      long: a long-lived session (coordinator, secretary, on-call). The gate, the host watchdog, the
+#               healthcheck and the memory watch cover these.
+#               task: a worker per task. The death watch and monitor-check cover it like every other lane.
+#   4 launcher  the command that starts Claude for this lane; the account it runs under is part of it.
+#   5 session   the Claude session id to resume after a restart, or -.
+#   6 cwd       the directory the lane runs in, or -.
+#
+# The coordinator is named by AGENT_CIRCLE_COORDINATOR, not by a column.
+#
+# lane	pane	kind	launcher	session	cwd
+coordinator	circle:1.1	long	claude-a --model opus	00000000-0000-4000-8000-000000000001	~/src/app
+secretary	circle:2.1	long	claude-a --model opus --effort medium	00000000-0000-4000-8000-000000000002	~/src/app
+on-call	circle:3.1	long	claude-b --model opus --effort medium	00000000-0000-4000-8000-000000000003	~/src/app
+w1	circle:4.1	task	claude-b --model sonnet	00000000-0000-4000-8000-000000000004	~/src/app-w1
+w2	circle:5.1	task	claude-c --model sonnet	-	~/src/app-w2
+#w3	circle:6.1	task	claude-c --model sonnet	-	~/src/app-w3

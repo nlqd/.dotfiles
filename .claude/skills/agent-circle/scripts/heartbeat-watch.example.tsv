@@ -1,0 +1,5 @@
+# heartbeat-watch table: one row per loop that touches a heartbeat file. Copy to heartbeat-watch.tsv next to the
+# scripts, or point HB_TABLE at your copy. Tab-separated: name, heartbeat path, max age in seconds, owner lane.
+# A path may not use ~ or $VARS: write it out in full.
+# name	path	max_age_s	owner
+worker-death-watch	/home/you/.cache/claude-bus/agent-circle/worker-death-watch.heartbeat	180	secretary

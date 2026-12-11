@@ -1,0 +1,19 @@
+# systemd --user unit for supervisor-loop.sh: restarts the loop when it dies; with `loginctl enable-linger` it also
+# starts at boot. Install: copy to ~/.config/systemd/user/, set the paths and env below, then
+#   systemctl --user daemon-reload && systemctl --user enable --now agent-circle-supervisor.service
+# %h is your home directory. The monitors read their config from this environment.
+[Unit]
+Description=agent-circle supervision (host monitors, self-healing, reboot-durable)
+After=default.target
+
+[Service]
+Type=simple
+Environment=AGENT_CIRCLE_DIR=%h/.claude/skills/agent-circle/scripts
+Environment=AGENT_CIRCLE_COORDINATOR=coordinator
+Environment=AGENT_CIRCLE_SESSION=circle
+ExecStart=/usr/bin/env bash %h/.claude/skills/agent-circle/scripts/supervisor-loop.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,6 @@
+{
+  "name": "board-panel",
+  "version": "0.1.0",
+  "description": "Read-only pane: the user's open asks, overdue worker results, due board items and account quota",
+  "types": "./types/index.d.ts"
+}

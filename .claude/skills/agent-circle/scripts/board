@@ -1,0 +1,1186 @@
+#!/usr/bin/env python3
+"""board: the human's decision board. Edits items.jsonl (the source of truth) and renders the markdown view from it.
+
+One durable list outside every agent's context: what is being executed, what waits on the user, what is done. The
+fields and the state machine are in board-schema.md next to the skill. History lives in git: board-watch.sh commits
+every change, so `board at "<when>"` renders the board as it was then.
+
+Config (env):
+  BOARD_DIR                the data dir: items.jsonl, the rendered board.md, a lock file and the nudgers' state.
+                           Default ~/.local/share/agent-circle/board. Created on the first write.
+  AGENT_CIRCLE_DIR         where the circle's scripts live, a git checkout (default: this file's dir). Config only.
+  AGENT_CIRCLE_STATE       runtime data outside BOARD_DIR (default $CLAUDE_BUS_ROOT/agent-circle, CLAUDE_BUS_ROOT
+                           default ~/.cache/claude-bus).
+  AGENT_CIRCLE_ROSTER      the lanes (default $AGENT_CIRCLE_DIR/roster.tsv), the layout of roster.example.tsv: tab-
+                           separated lane, pane, kind, launcher, session, cwd; lines starting with # are skipped. The
+                           board reads column 1 only: an owner must be a lane, the user or a person.
+  BOARD_PEOPLE             people who may own an item, one name per line in column 1 (default $BOARD_DIR/people.tsv).
+  AGENT_CIRCLE_USER_INBOX  the human's name on the bus and on the board (default "user").
+  AGENT_CIRCLE_COORDINATOR the coordinator lane, the default for --by (default "unknown").
+  BOARD_WEEKEND_OK_DIR     a file weekend-ok-<YYYY-MM-DD> here marks a weekend day the circle works (default
+                           AGENT_CIRCLE_STATE, the dir expect.sh reads the same marks from).
+  BOARD_SEQ_LINT           a linter for command-sequence files, run as argv `<linter> <seq path>`; exit 0 passes.
+                           Unset: no seq gate.
+  BOARD_GH                 the gh CLI for probes (default "gh").
+  BOARD_NEEDS_WARN, BOARD_WIP_CAP  warning thresholds (15, 25); 0 turns one off.
+  BOARD_NOW                the tests' clock (ISO 8601). A write to the default BOARD_DIR under it is refused.
+Times with no offset read as local time (the TZ env var).
+"""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager, nullcontext
+
+DEFAULT_DIR = os.path.expanduser("~/.local/share/agent-circle/board")
+HERE = os.path.realpath(os.environ.get("BOARD_DIR") or DEFAULT_DIR)
+ITEMS = os.path.join(HERE, "items.jsonl")
+LOCK = os.path.join(HERE, ".items.lock")
+CIRCLE_DIR = os.environ.get("AGENT_CIRCLE_DIR") or os.path.dirname(os.path.realpath(__file__))
+HUMAN = os.environ.get("AGENT_CIRCLE_USER_INBOX") or "user"
+BY = os.environ.get("AGENT_CIRCLE_COORDINATOR") or "unknown"
+
+STATES = ["asked", "executing", "blocked", "verifying", "needs_user", "needs_ack", "info", "done", "cleaned", "dropped"]
+NEXT = {
+    "asked": {"executing", "needs_user", "dropped"},
+    "executing": {"blocked", "verifying", "needs_user", "done", "dropped"},
+    "blocked": {"executing", "needs_user", "dropped"},
+    "verifying": {"done", "executing"},
+    "needs_user": {"executing", "done", "dropped", "asked"},
+    "needs_ack": {"done", "dropped"},
+    "info": {"done", "dropped"},
+    "done": {"cleaned"},
+    "cleaned": set(),
+    "dropped": set(),
+}
+RECHECK_MIN = {"needs_user": 240, "asked": 120, "executing": 120, "blocked": 240,
+               "verifying": 60, "info": 1440, "done": 1440}
+DIGEST_RECHECK_MIN = 1440
+
+SECTIONS = [
+    ("overnight", "## Overnight in one line"),
+    ("today", "## Today ({day}): work people asked for, in progress"),
+    ("needs", "## Needs you"),
+    ("exec", "## Being executed (no action from you unless it says so)"),
+    ("know", "## Know about"),
+    ("done", "## Done"),
+]
+PREAMBLE = (
+    "Each item has a STABLE id (A1, A2...) that never changes or gets reused, "
+    "so a review comment thread on an item stays with it.\n"
+    "New items get the next free id. Resolved items move to \"Done\" with their id. "
+    "Detail lives in linked files and PRs."
+)
+PUBLIC_ID = re.compile(r"^A\d+$")
+SEQ_LINT = os.environ.get("BOARD_SEQ_LINT", "")
+# seq as a whole word (seq-x.md, SEQ-1109.md, a-seq-b.md); consequences.md and sequence.md are not seqs.
+SEQ_NAMED = re.compile(r"\S*\bseq\b\S*\.md\b", re.IGNORECASE)
+# The user once re-answered picks already made. Measured on a few hundred past picks: 3 shared words of 5+ letters
+# flags about half real re-asks, 4 flags almost none, so 3 it is, with --not-dup "<id> <why>" as the escape.
+DUP_WINDOW = dt.timedelta(days=14)
+DUP_WORDS = 3
+DUP_SHOWN = 3
+DUP_STOP = {"about", "after", "again", "asked", "because", "before", "being", "could", "needs", "other", "should",
+            "since", "still", "their", "there", "these", "those", "through", "today", "until", "where", "which",
+            "while", "would", "option", "please"}
+NOT_DUP = re.compile(r"A\d+\s+\S.*")
+
+
+def now():
+    fixed = os.environ.get("BOARD_NOW")
+    return dt.datetime.fromisoformat(fixed) if fixed else dt.datetime.now().astimezone().replace(microsecond=0)
+
+
+def local_tz():
+    return now().tzinfo
+
+
+# Every open state gets a due unless one is given, in working days, and the sweep tells its owner once when it passes:
+# an item with no time on it is never late, so nobody looks again.
+DUE_DAYS = {"executing": 1, "asked": 1, "needs_user": 1, "verifying": 1, "blocked": 2, "info": 7}
+DUE_DEFAULT_STATES = set(DUE_DAYS)
+DUE_OPEN_STATES = {"asked", "executing", "blocked", "verifying"}
+DUE_HOUR = 10
+
+
+def parse_due(value):
+    """A due with no offset reads as local time."""
+    due = dt.datetime.fromisoformat(value)
+    return due if due.tzinfo else due.replace(tzinfo=local_tz())
+
+
+def working_days_after(at, count):
+    """The next `count` Mon-Fri dates after `at`'s date. No holiday list."""
+    days, day = [], at.date()
+    while len(days) < count:
+        day += dt.timedelta(days=1)
+        if day.weekday() < 5:
+            days.append(day)
+    return days
+
+
+def default_due(at, days=1):
+    day = working_days_after(at, days)[-1]
+    return dt.datetime(day.year, day.month, day.day, DUE_HOUR, tzinfo=at.tzinfo).isoformat()
+
+
+def give_default_due(item):
+    if item["state"] in DUE_DEFAULT_STATES and not item.get("due"):
+        item["due"] = default_due(now(), DUE_DAYS[item["state"]])
+        print(f"board: {item['id']} due {item['due']} (default; board set {item['id']} due=<iso> to change)",
+              file=sys.stderr)
+
+
+def parse_time(s):
+    return dt.datetime.fromisoformat(s)
+
+
+# Asks once sat in blocked with text days old, then reached Needs you unread; `updated` could not show it, since state
+# moves reset it. text_at moves only with the words, and text is trusted for one day.
+TEXT_TRUST_H = 24
+LEAVE_NEEDS_CHECK_MIN = 60
+REDATE_CHECK_MIN = 30
+ROSTER = os.environ.get("AGENT_CIRCLE_ROSTER") or os.path.join(CIRCLE_DIR, "roster.tsv")
+PEOPLE = os.environ.get("BOARD_PEOPLE") or os.path.join(HERE, "people.tsv")
+STATE_DIR = os.environ.get("AGENT_CIRCLE_STATE") or os.path.join(
+    os.environ.get("CLAUDE_BUS_ROOT") or os.path.expanduser("~/.cache/claude-bus"), "agent-circle")
+WEEKEND_OK_DIR = os.environ.get("BOARD_WEEKEND_OK_DIR") or STATE_DIR
+
+
+def hours_since(stamp):
+    return (now() - parse_time(stamp)).total_seconds() / 3600
+
+
+def text_age_h(item):
+    return hours_since(item.get("text_at") or item["created"])
+
+
+def checked_within(item, minutes, prefix=""):
+    """A real check (not the one `new` writes) under `minutes` old whose evidence starts with `prefix`."""
+    c = item.get("checked") or {}
+    evidence = str(c.get("evidence", ""))
+    return bool(c.get("at")) and evidence != "created" and evidence.startswith(prefix) and hours_since(c["at"]) * 60 < minutes
+
+
+def text_fresh(item):
+    return text_age_h(item) < TEXT_TRUST_H or checked_within(item, TEXT_TRUST_H * 60, "reread:")
+
+
+def owner_problem(owner):
+    names = {HUMAN}
+    for path in (ROSTER, PEOPLE):
+        try:
+            with open(path) as f:
+                names |= {line.split("\t")[0].strip() for line in f if line.strip() and not line.startswith("#")}
+        except OSError:
+            pass
+    if owner not in names:
+        return f"owner {owner} is not a lane in {ROSTER}, {HUMAN}, or a name in {PEOPLE}"
+    return None
+
+
+def load(path=None):
+    try:
+        with open(path or ITEMS) as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def loads_text(text):
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+@contextmanager
+def locked_items():
+    """Read-modify-write under a lock; the file is replaced atomically so watchers never see half a write."""
+    if HERE == os.path.realpath(DEFAULT_DIR) and os.environ.get("BOARD_NOW"):
+        sys.exit("board: refused, BOARD_NOW is the tests' clock and this is the live board; set BOARD_DIR to a temp dir")
+    os.makedirs(HERE, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = load()
+        yield items
+        fd, tmp = tempfile.mkstemp(dir=HERE, prefix=".items.", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            for item in items:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        os.replace(tmp, ITEMS)
+
+
+def stop_if_dry_run(args, item):
+    """Called inside locked_items after every check: leaving here skips the write. An agent once ran a close on the
+    live board only to see whether it would be refused."""
+    if args.dry_run:
+        print(f"board: dry run, nothing written; {item['id']} would be accepted as {item['state']}")
+        sys.exit(0)
+
+
+def find(items, item_id):
+    """An exact id wins over an alias, so an item folded into another stays addressable."""
+    for item in items:
+        if item["id"] == item_id:
+            return item
+    for item in items:
+        if item_id in item.get("aliases", []):
+            return item
+    sys.exit(f"board: no item {item_id}")
+
+
+def section_of(item):
+    kind = item.get("kind", "item")
+    if kind == "digest":
+        return "overnight"
+    state = item["state"]
+    if state in ("done", "cleaned", "dropped") or kind == "footer":
+        return "done"
+    # needs_ack: an answer the user has not seen yet stays in Needs you, so it cannot scroll away in chat.
+    if state in ("needs_user", "needs_ack"):
+        return "needs"
+    if state == "info":
+        return "know"
+    if item.get("today"):
+        return "today"
+    return "exec"
+
+
+def id_number(item_id):
+    digits = re.sub(r"\D", "", item_id)
+    return int(digits) if digits else 0
+
+
+def sort_key(item):
+    return (item.get("rank", 10**9), id_number(item["id"]))
+
+
+def label(item):
+    ids = [item["id"], *item.get("aliases", [])]
+    public = [i for i in ids if PUBLIC_ID.match(i)]
+    return "/".join(public)
+
+
+def line_of(item, number=None):
+    if item.get("kind") == "footer":
+        return item["text"]
+    tag = label(item)
+    body = f"{tag}. {item['text']}" if tag else item["text"]
+    if item.get("note"):
+        body = f"{body} [now: {item['note']}]"
+    if item.get("state") == "needs_ack":
+        body = f"ack: {body}"
+    return f"{number}. {body}" if number is not None else f"- {body}"
+
+
+def render(items):
+    as_of = max((parse_time(i["updated"]) for i in items), default=now())
+    out = [f"# The board ({as_of:%a %Y-%m-%d, %H:%M})", "", PREAMBLE]
+    by_section = {}
+    for item in sorted(items, key=sort_key):
+        if item["state"] in ("cleaned", "dropped") and item.get("kind") != "footer":
+            continue
+        by_section.setdefault(section_of(item), []).append(item)
+    for key, heading in SECTIONS:
+        out += ["", heading.format(day=f"{as_of:%a %m-%d}"), ""]
+        rows = by_section.get(key, [])
+        plain = [r for r in rows if not r.get("group")]
+        footers = [r for r in plain if r.get("kind") == "footer"]
+        plain = sorted((r for r in plain if r.get("kind") != "footer"), key=lambda r: r["state"] == "needs_ack")
+        numbered = key == "today"
+        out += [line_of(r, n if numbered else None) for n, r in enumerate(plain, 1)]
+        groups = {}
+        for r in rows:
+            if r.get("group"):
+                groups.setdefault(r["group"], []).append(r)
+        for title, members in groups.items():
+            out += ["", title]
+            out += [f"- {r['id']}. {r['text']}" for r in members]
+        out += [line_of(r) for r in footers]
+    return "\n".join(out) + "\n"
+
+
+def recheck_minutes(item):
+    # A cleaned or dropped item is closed for good: no recheck, whatever its kind or its own recheck_min says.
+    if item["state"] in ("cleaned", "dropped"):
+        return None
+    if "recheck_min" in item:
+        return item["recheck_min"]
+    if item.get("kind") == "digest":
+        return DIGEST_RECHECK_MIN
+    return RECHECK_MIN.get(item["state"])
+
+
+URGENCY = ["needs_user", "verifying", "blocked", "asked", "executing", "done", "info"]
+
+
+CLOSED = ("done", "cleaned", "dropped")
+
+
+def due(items, at=None, demote=(), open_only=False):
+    """Items nobody has confirmed within their recheck window. Never confirmed means due now.
+    Order: items not in the previous digest first (rotation, so a short digest cannot starve an item),
+    then human asks, then by state urgency, then the longest overdue.
+    open_only drops the closed states (done, cleaned, dropped): the sweep digest asks about live work only."""
+    at = at or now()
+    rows = []
+    for item in items:
+        if item.get("kind") == "footer" or (open_only and item["state"] in CLOSED):
+            continue
+        window = recheck_minutes(item)
+        if window is None:
+            continue
+        checked = item.get("checked")
+        overdue = float("inf") if not checked else (at - parse_time(checked["at"])).total_seconds() / 60 - window
+        if overdue >= 0:
+            human_first = 0 if (item.get("today") or item.get("asked_by")) else 1
+            urgency = URGENCY.index(item["state"]) if item["state"] in URGENCY else len(URGENCY)
+            shown_last_time = 1 if item["id"] in demote else 0
+            rows.append(((shown_last_time, human_first, urgency, -overdue, sort_key(item)), item))
+    rows.sort(key=lambda r: r[0])
+    return [item for _, item in rows]
+
+
+def next_public_id(items):
+    used = [id_number(i) for item in items for i in [item["id"], *item.get("aliases", [])] if PUBLIC_ID.match(i)]
+    return f"A{max(used, default=0) + 1}"
+
+
+# SECURITY: a probe is data that any lane able to write the board can set, and the watcher runs it on the host. So the
+# only probe is a GitHub PR read with a strict shape, run as an argv list; there is no shell probe. A free-form shell
+# probe would let any lane run host commands through the watcher.
+PROBE_REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+PROBE_KEYS = {"type", "repo", "number"}
+
+
+def probe_problem(probe):
+    """Why a probe is not a valid {"type": "gh_pr", "repo": "owner/name", "number": N}, or None."""
+    if not isinstance(probe, dict):
+        return "a probe is a JSON object"
+    if probe.get("type") != "gh_pr":
+        return f"unknown probe type {probe.get('type')!r}; the only one is gh_pr"
+    if set(probe) != PROBE_KEYS:
+        return f"a gh_pr probe has exactly the keys {sorted(PROBE_KEYS)}, got {sorted(probe)}"
+    repo, number = probe["repo"], probe["number"]
+    if not (isinstance(repo, str) and PROBE_REPO.fullmatch(repo)):
+        return f"repo {repo!r} is not owner/name"
+    if not (type(number) is int and number > 0):
+        return f"number {number!r} is not a positive integer"
+    return None
+
+
+def coerce(key, value):
+    if key in ("today",):
+        return value.lower() in ("1", "true", "yes")
+    if key in ("rank", "recheck_min"):
+        return int(value)
+    if key in ("aliases",):
+        return [v for v in value.split(",") if v]
+    if key == "asked_by":
+        return json.loads(value)
+    if key == "probe":
+        try:
+            probe = json.loads(value)
+        except ValueError:
+            sys.exit(f"board: refused, probe={value} is not JSON")
+        problem = probe_problem(probe)
+        if problem:
+            sys.exit(f"board: refused, {problem}")
+        return probe
+    if key == "due":
+        try:
+            due = parse_due(value)
+        except ValueError:
+            sys.exit(f"board: refused, due={value} is not an ISO time like 2026-11-27T10:00+07:00")
+        day = due.astimezone(local_tz()).date()
+        if day.weekday() >= 5 and not os.path.exists(os.path.join(WEEKEND_OK_DIR, f"weekend-ok-{day.isoformat()}")):
+            sys.exit(f"board: refused, due={value} is on a weekend; no weekend dues, use a weekday, or mark the day "
+                     f"worked with {WEEKEND_OK_DIR}/weekend-ok-{day.isoformat()}")
+    return value
+
+
+# Text that asks the user for a decision or a host step belongs in Needs you: "your go", "your call" and sudo asks
+# once sat in chat or in Know about, so the user never saw them as asks. asked/info/blocked items saying so are
+# moved; executing/verifying are left alone, since a needs_user item keeps its words after the answer and work starts.
+DECISION = re.compile(rf"(?i)\bsudo\b|\b(?:your|{re.escape(HUMAN)}'?s) (?:go|call|ok)\b")
+WAITING = {"asked", "info", "blocked"}
+
+
+def asks_user(text):
+    return bool(DECISION.search(text or ""))
+
+
+# The user names a core set of things worth asking; the coordinator decides everything else. A needs_user item names
+# its kind; promise-hook's "auto:" items are exempt. Lint lists the rest.
+CORE_KINDS = ("prod", "knowledge", "secret", "outward", "delete", "host", "people", "money", "gate")
+NO_CORE = ("a needs_user item names its core kind (--core or core=): " + "|".join(CORE_KINDS)
+           + ". None fits: decide it yourself, log the evidence, and tell the user after in one line")
+# The kind is self-declared, so a plausible tag could pass an own-work ask; these catch the two common shapes.
+READ_ONLY = re.compile(r"(?i)\b(?:read[- ]only|dry[- ]run)\b")
+# A read-only step or a dry run before the real one is still a write ask.
+WRITES = re.compile(r"(?i)\b(?:then|apply|install\w*|mounts?|rw|delete|remove|recreate|restart|backup|set|chmod|fix|add|"
+                    r"create|merge|press|write|change|wire|load|publish|sudo)\b|run on (?:a )?host")
+FETCH_VALUE = re.compile(r"(?i)\b(?:get|fetch|send|give|share|paste|copy|look up|need|provide|tell|dm|where)\b[^.?!]{0,40}?"
+                         r"\b(?:values?|passwords?|pw|tokens?|keys?|secrets?|creds?|credentials?)\b")
+CHANGES_SECRET = re.compile(r"(?i)\b(?:rotat|revok|grant)\w*")
+
+
+def core_misfit(text, core):
+    if core in ("prod", "knowledge", "host") and READ_ONLY.search(text) and not WRITES.search(text):
+        return "the text says read-only or dry-run, and read-only is always allowed: run it, no ask"
+    if core == "secret" and FETCH_VALUE.search(text) and not CHANGES_SECRET.search(text):
+        return ("core secret is for a change to a secret (rotate, revoke, grant); a value is found by a lane: "
+                "look, then report found or not found")
+    return None
+
+
+# A Needs-you line that named another item's id instead of its subject reached the user, who could not tell what it was.
+INTERNAL_ID = re.compile(r"(?i)(?<![\w/.-])[AE]-?\d{3,5}[a-z]?\b")
+
+
+def needs_misfit(text, core):
+    if not text.startswith("auto:") and INTERNAL_ID.search(text):
+        return (f"the text names {INTERNAL_ID.search(text).group(0)}, an internal id; "
+                "name the subject in plain words (the database upgrade retry, not A1000 retry)")
+    return core_misfit(text, core)
+
+
+def dup_words(text):
+    return set(re.findall(r"[a-z0-9][a-z0-9-]{4,}", text.lower())) - DUP_STOP
+
+
+def earlier_picks(items, text, at):
+    """The user's picks (core set) of the last 14 days, any state, that share 3+ content words with text."""
+    words = dup_words(text)
+    return [item for item in items
+            if item.get("core") and at - dt.datetime.fromisoformat(item["created"]) <= DUP_WINDOW
+            and len(words & dup_words(item["text"])) >= DUP_WORDS]
+
+
+def refuse_dup_pick(items, item, not_dup):
+    hits = earlier_picks(items, item["text"], now())
+    if hits and not (not_dup and NOT_DUP.fullmatch(not_dup)):
+        shown = "\n".join(f"  {h['id']} [{h['state']}] {h['text']}" for h in hits[:DUP_SHOWN])
+        sys.exit(f"board: refused, the user may have made this pick already:\n{shown}\n"
+                 f"if it is a new pick, add --not-dup \"<id> <why it is new>\"")
+    if not_dup:
+        item["not_dup"] = not_dup
+
+
+def cmd_new(args):
+    # Moved, not refused, so a typed ask lands in the user's list. "auto:" items (promise-hook) keep their state: they
+    # carry no pick and would crowd Needs you; lint reports them instead.
+    if asks_user(args.text) and args.state in WAITING and not args.text.startswith("auto:"):
+        print(f"board: the text asks the user (sudo / your go / your call), so it is filed as needs_user, not "
+              f"{args.state}; give it a pick the user can answer", file=sys.stderr)
+        args.state = "needs_user"
+    if args.state == "needs_user" and not args.core and not args.text.startswith("auto:"):
+        sys.exit(f"board: refused, {NO_CORE}")
+    if args.state == "needs_user" and needs_misfit(args.text, args.core):
+        sys.exit(f"board: refused, {needs_misfit(args.text, args.core)}")
+    auto = args.text.startswith("auto:")
+    if args.owner and not auto and owner_problem(args.owner):
+        sys.exit(f"board: refused, {owner_problem(args.owner)}")
+    if args.state == "blocked" and not auto and not args.waiting_on:
+        sys.exit(f"board: refused, {NO_WAITING_ON}")
+    if args.waiting_on == HUMAN and args.state != "needs_user":
+        sys.exit(f"board: refused, {WAITING_ON_USER}")
+    with locked_items() as items:
+        item_id = next_public_id(items) if not args.internal else f"N{max([id_number(i['id']) for i in items if i['id'].startswith('N')], default=0) + 1}"
+        stamp = now().isoformat()
+        item = {"id": item_id, "text": args.text, "state": args.state, "created": stamp, "updated": stamp,
+                "text_at": stamp, "checked": {"at": stamp, "by": args.by, "evidence": "created"}}
+        if args.waiting_on:
+            item["waiting_on"] = args.waiting_on
+        if args.owner:
+            item["owner"] = args.owner
+        if args.today:
+            item["today"] = True
+        if args.asked_by:
+            item["asked_by"] = {"who": args.asked_by, "at": stamp}
+        if args.core:
+            item["core"] = args.core
+        if args.due:
+            item["due"] = coerce("due", args.due)
+        give_default_due(item)
+        if too_long_for_needs(item):
+            sys.exit(f"board: refused, {too_long_for_needs(item)}")
+        if item["state"] == "needs_user" and not auto:
+            refuse_dup_pick(items, item, args.not_dup)
+        if item["state"] == "executing" and not args.text.startswith("auto:"):
+            gate_seq(item, new=True)
+        stop_if_dry_run(args, item)
+        items.append(item)
+        warning = None if auto or item["state"] not in ACTIVE else wip_warning(items, item.get("owner", "-"))
+        needs = needs_warning(items) if item["state"] == "needs_user" else None
+    for line in (warning, needs):
+        if line:
+            print(line, file=sys.stderr)
+    print(item_id)
+
+
+def cmd_set(args):
+    # --retitle with no text= once exited 0 and changed no title on seven items.
+    if args.retitle and not any(p.startswith("text=") for p in args.pairs):
+        print(f"board: --retitle needs text='<new title>'; nothing changed on {args.id}", file=sys.stderr)
+        sys.exit(2)
+    with locked_items() as items:
+        item = find(items, args.id)
+        before = dict(item)
+        changes = dict(pair.partition("=")[::2] for pair in args.pairs)
+        # every reader takes checked as the {at, by, evidence} object; a string from set once crashed lint
+        if "checked" in changes:
+            sys.exit(f"board: refused, checked is written by: board check --by <you> --evidence '...' {args.id}")
+        evidence = changes.pop("evidence", None)
+        if evidence is not None and not evidence.strip():
+            sys.exit("board: refused, evidence= is empty; give the link, job number or probe result")
+        kept = title_kept(item.get("text", ""), changes["text"]) if "text" in changes else 1.0
+        if kept < TITLE_KEEP and not args.retitle:
+            sys.exit(f"board: refused, text= keeps {kept:.0%} of {args.id}'s title words (under {TITLE_KEEP:.0%}). "
+                     f"A status goes in note='...', shown after the title; a new title: board set {args.id} --retitle text='...'")
+        if changes.get("core") and changes["core"] not in CORE_KINDS:
+            sys.exit(f"board: refused, unknown core kind {changes['core']}; one of {'|'.join(CORE_KINDS)}")
+        if "text" in changes and asks_user(changes["text"]) and changes.get("state", item["state"]) in WAITING:
+            print(f"board: the new text asks the user (sudo / your go / your call), so {item['id']} moves to needs_user",
+                  file=sys.stderr)
+            args.pairs = [p for p in args.pairs if not p.startswith("state=")] + ["state=needs_user"]
+        for pair in args.pairs:
+            key, _, value = pair.partition("=")
+            if key == "evidence":
+                continue
+            if key == "state":
+                if value not in STATES:
+                    sys.exit(f"board: unknown state {value}; one of {', '.join(STATES)}")
+                if value != item["state"] and value not in NEXT[item["state"]]:
+                    print(f"board: warning, unusual move {item['state']} -> {value} on {item['id']}", file=sys.stderr)
+            if value == "":
+                item.pop(key, None)
+            else:
+                item[key] = coerce(key, value)
+        if item["state"] == "executing" and ("state" in changes or "seq" in changes):
+            gate_seq(item)
+        if "state" in changes:
+            give_default_due(item)
+        if evidence:
+            item["checked"] = {"at": now().isoformat(), "by": args.by, "evidence": evidence}
+        refuse_board_move(item, before, changes)
+        stamp_close(item, before, changes.get("note"), args.by, evidence)
+        touched = "core" in changes or "state=needs_user" in args.pairs
+        if item["state"] == "needs_user" and not item.get("core") and touched:
+            sys.exit(f"board: refused, {NO_CORE}")
+        if item["state"] == "needs_user" and (touched or "text" in changes) and needs_misfit(item["text"], item.get("core")):
+            sys.exit(f"board: refused, {needs_misfit(item['text'], item.get('core'))}")
+        if too_long_for_needs(item):
+            sys.exit(f"board: refused, {too_long_for_needs(item)}")
+        stop_if_dry_run(args, item)
+        item["updated"] = now().isoformat()
+        moved_in = ("owner" in changes or "state" in changes) and item["state"] in ACTIVE
+        warning = wip_warning(items, item.get("owner", "-")) if moved_in else None
+        onto_needs = item["state"] == "needs_user" and before["state"] != "needs_user"
+        needs = needs_warning(items) if onto_needs else None
+    for line in (warning, needs):
+        if line:
+            print(line, file=sys.stderr)
+
+
+# set text= used for a status line once wiped titles three times in one day, each restored from git by hand. A status
+# goes in note=; text= must keep half the title's words or say --retitle.
+TITLE_KEEP = 0.5
+
+
+def title_words(text):
+    return set(re.findall(r"[a-z0-9]+", str(text).lower()))
+
+
+def title_kept(old, new):
+    words = title_words(old)
+    return len(words & title_words(new)) / len(words) if words else 1.0
+
+
+NO_WAITING_ON = "a blocked item names what it waits on (waiting_on=<lane, person or item id>)"
+WAITING_ON_USER = f"waiting on {HUMAN} goes on Needs you: set state=needs_user with a pick, not waiting_on={HUMAN}"
+
+
+# Overdue items were re-dated again and again with no decision. A 4th re-date has to come with one.
+SNOOZE_MAX = 3
+SNOOZE_EXITS = {"needs_user", "done", "cleaned", "dropped"}
+
+
+def ordinal(n):
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def refuse_board_move(item, before, changes):
+    """The moves that hid the user's calls, snoozed overdue items and gave items owners who cannot act."""
+    text_changed = "text" in changes and item.get("text") != before.get("text")
+    if text_changed:
+        item["text_at"] = now().isoformat()
+    auto = str(item.get("text", "")).startswith("auto:")
+    moved = item["state"] != before["state"]
+    if moved and item["state"] == "needs_user" and not text_fresh(item):
+        sys.exit(f"board: refused, {item['id']}'s text is {text_age_h(item):.0f} h old and Needs you takes only text "
+                 f"read in the last {TEXT_TRUST_H} h. Re-read it, then: board check {item['id']} --evidence "
+                 f"'reread: <what still holds>', or set new text= in this call")
+    if moved and before["state"] == "needs_user" and not checked_within(item, LEAVE_NEEDS_CHECK_MIN):
+        sys.exit(f"board: refused, leaving Needs you needs a check under {LEAVE_NEEDS_CHECK_MIN} min old with what "
+                 f"decided it: board check {item['id']} --evidence '{HUMAN} HH:MM: <answer>', then the move")
+    if (moved or "waiting_on" in changes) and not auto:
+        if item["state"] == "blocked" and not item.get("waiting_on"):
+            sys.exit(f"board: refused, {NO_WAITING_ON}")
+        if item.get("waiting_on") == HUMAN and item["state"] != "needs_user":
+            sys.exit(f"board: refused, {WAITING_ON_USER}")
+    note_changed = "note" in changes and item.get("note") != before.get("note")
+    if "due" in changes and before.get("due") and parse_due(before["due"]) <= now():
+        if not (text_changed or note_changed) and not checked_within(item, REDATE_CHECK_MIN):
+            sys.exit(f"board: refused, {item['id']} is past its due; moving the due needs a new note= saying why, or "
+                     f"a check under {REDATE_CHECK_MIN} min old: board check {item['id']} --evidence '<what you found>'")
+        item["snoozes"] = before.get("snoozes", 0) + 1
+        decided = item.get("owner") != before.get("owner") or item["state"] in SNOOZE_EXITS
+        if item["snoozes"] > SNOOZE_MAX and not decided:
+            sys.exit(f"board: refused, this is the {ordinal(item['snoozes'])} re-date of overdue {item['id']}. "
+                     f"In the same call hand it on (owner=), close it (state=done|dropped) or put it on Needs you "
+                     f"(state=needs_user)")
+    if changes.get("owner") and not auto and owner_problem(changes["owner"]):
+        sys.exit(f"board: refused, {owner_problem(changes['owner'])}")
+
+
+# A bulk close with plain state=done once left every item with the evidence "created", so an audit could not tell a
+# close by check from a close by age. A close (open -> done, cleaned or dropped) carries its why in the same call:
+# evidence=, or note= (stamped as the evidence), or a real check under CLOSE_CHECK_MIN old. done -> cleaned is
+# archiving: the evidence was taken at the close.
+CLOSE_CHECK_MIN = 60
+
+
+def stamp_close(item, before, note, by, evidence):
+    if item["state"] not in CLOSED or before["state"] in CLOSED or evidence:
+        return
+    if checked_within(item, CLOSE_CHECK_MIN):
+        return
+    if note and note.strip():
+        item["checked"] = {"at": now().isoformat(), "by": by, "evidence": note}
+        return
+    sys.exit(f"board: refused, closing {item['id']} ({before['state']} -> {item['state']}) needs its why in the same "
+             f"call: evidence='<link, job number, probe result>' or note='<why>' (stamped as the evidence), or a check "
+             f"under {CLOSE_CHECK_MIN} min old (board check {item['id']} --evidence '...')")
+
+
+def file_sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
+def gate_seq(item, new=False):
+    """An executing seq item runs the seq as linted now; the sha pins which bytes passed. Exits (nothing written) if not.
+    No BOARD_SEQ_LINT: no gate."""
+    if not SEQ_LINT:
+        return
+    path = item.get("seq")
+    if not path:
+        named = SEQ_NAMED.search(item.get("text", ""))
+        if named:
+            how = ("file it with --state blocked, then board set <id> seq=<abs path> state=executing" if new
+                   else f"board set {item['id']} seq=<abs path>")
+            sys.exit(f"board: refused, the item names {named.group(0)}; link the seq first: {how}")
+        return
+    if not (os.path.isabs(path) and os.path.isfile(path)):
+        sys.exit(f"board: refused, seq {path} is not an existing absolute path")
+    sha = file_sha(path)
+    r = subprocess.run([SEQ_LINT, path], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode != 0:
+        sys.exit(f"board: refused, the seq linter fails on {path} (sha {sha}); fix the seq or argue each line:\n"
+                 f"{r.stdout}{r.stderr}".rstrip())
+    if file_sha(path) != sha:
+        sys.exit(f"board: refused, {path} changed while the seq linter ran; run the move again")
+    item["seq_lint"] = {"sha": sha, "at": now().isoformat()}
+
+
+def cmd_check(args):
+    if not args.evidence.strip():
+        sys.exit("board: a check needs evidence (link, job number or probe result)")
+    with locked_items() as items:
+        item = find(items, args.id)
+        item["checked"] = {"at": now().isoformat(), "by": args.by, "evidence": args.evidence}
+        state = item["state"]
+    # A check never moves an item; callers took it for a close and the user kept seeing answered asks.
+    if state == "needs_user":
+        sys.exit(f"board: {args.id} checked, still needs_user; if the user answered: board set {args.id} state=done (or executing)")
+
+
+def cmd_ack(args):
+    """The user has seen these answers: needs_ack -> done. Refuses (writing nothing) if any id is not an ack item."""
+    with locked_items() as items:
+        if args.ids == ["all-acks"]:
+            acks = [i for i in items if i["state"] == "needs_ack"]
+        else:
+            acks = [find(items, i) for i in args.ids]
+        for item in acks:
+            if item["state"] != "needs_ack":
+                sys.exit(f"board: {item['id']} is {item['state']}, not an answer waiting for the user's ack; nothing changed")
+        stamp = now().isoformat()
+        for item in acks:
+            item["state"] = "done"
+            item["updated"] = stamp
+            item["checked"] = {"at": stamp, "by": HUMAN, "evidence": f"acked by {HUMAN}"}
+    print(" ".join(i["id"] for i in acks) or "no answers waiting for an ack")
+
+
+def cmd_render(args):
+    items = load()
+    text = render(items)
+    if not args.out:
+        sys.stdout.write(text)
+        return
+    # In place, same inode: an atomic rename swaps the inode, and a file watcher on the old one (a review tool's live
+    # reload) stops seeing changes. The view is small and only this command writes it.
+    with open(args.out, "w") as f:
+        f.write(text)
+
+
+def cmd_due(args):
+    for item in due(load(), demote=set(args.demote.split()), open_only=args.open_only)[: args.limit]:
+        checked = item.get("checked", {}).get("at", "never")
+        print(f"{item['id']}\t{item['state']}\t{item.get('owner', '-')}\tchecked {checked}\t{item['text'][:90]}")
+
+
+def overdue(items, at):
+    rows = [i for i in items if i["state"] in DUE_OPEN_STATES and i.get("due") and parse_due(i["due"]) <= at]
+    return sorted(rows, key=lambda i: (parse_due(i["due"]), sort_key(i)))
+
+
+def cmd_overdue(args):
+    """Bookkeeping writes here leave `updated` alone: a review metric counts items not updated in 24 h."""
+    if args.count:
+        rows = overdue(load(), now())
+        oldest = f" oldest {rows[0]['id']} due {rows[0]['due']}" if rows else ""
+        print(f"{len(rows)} {len({i.get('owner', '') for i in rows})}{oldest}")
+        return
+    if args.mark is None:
+        for item in (i for i in overdue(load(), now()) if i.get("due_told") != i["due"]):
+            print(f"{item['id']}\t{item.get('owner', '')}\t{item['due']}\t{item['text']}")
+        return
+    with locked_items() as items:
+        rows = [i for i in overdue(items, now()) if i.get("due_told") != i["due"]]
+        for item in rows:
+            print(f"{item['id']}\t{item.get('owner', '')}\t{item['due']}\t{item['text']}")
+            if not args.mark or item["id"] in args.mark:
+                item["due_told"] = item["due"]
+
+
+def cmd_backfill_due(args):
+    """For a board that predates dues: spread a due over the next working days, stalest first, so the first sweep is
+    small."""
+    if args.working_days < 1:
+        sys.exit("board: refused, --working-days must be 1 or more")
+    with (locked_items() if args.apply else nullcontext(load())) as items:
+        todo = sorted((i for i in items if i["state"] in DUE_DEFAULT_STATES and not i.get("due")),
+                      key=lambda i: parse_time(i["updated"]))
+        at = now()
+        days = working_days_after(at, args.working_days)
+        hours = range(DUE_HOUR, 18)
+        per_day = -(-len(todo) // len(days)) if todo else 0
+        for n, item in enumerate(todo):
+            day = days[n // per_day]
+            hour = hours[(n % per_day) * len(hours) // per_day]
+            due = dt.datetime(day.year, day.month, day.day, hour, tzinfo=at.tzinfo).isoformat()
+            print(f"{item['id']}\t{item.get('owner', '')}\t{due}")
+            item["due"] = due  # the dry run holds a plain load(), so this never reaches the file
+        if not args.apply:
+            print(f"dry run: {len(todo)} items; --apply writes them", file=sys.stderr)
+
+
+def snapshot_commits(hours_fine=24):
+    """One commit per day (the day's last), plus one per hour for the last `hours_fine` h: thousands of commits of a
+    large file are too many to read, and a day is enough resolution."""
+    log = subprocess.run(["git", "-C", HERE, "log", "--format=%H %cI", "--", "items.jsonl"], capture_output=True,
+                         text=True, check=True).stdout.split("\n")
+    picked, seen = [], set()
+    cutoff = now() - dt.timedelta(hours=hours_fine)
+    for line in filter(None, log):
+        sha, at = line.split(" ")
+        at = parse_time(at)
+        bucket = at.strftime("%Y%m%d%H") if at >= cutoff else at.strftime("%Y%m%d")
+        if bucket not in seen:
+            seen.add(bucket)
+            picked.append((sha, at))
+    return picked  # newest first
+
+
+def cmd_backfill_text_at(args):
+    """For a board that predates text_at: take it from git. Errs older: an edit between two snapshots gets the earlier
+    snapshot's time, so an item reads stale a little early, never late."""
+    snaps = snapshot_commits()
+    texts = []
+    for sha, at in snaps:
+        shown = subprocess.run(["git", "-C", HERE, "show", f"{sha}:items.jsonl"], capture_output=True, text=True)
+        texts.append((at, {i["id"]: i.get("text") for i in loads_text(shown.stdout)} if shown.returncode == 0 else {}))
+    with (locked_items() if args.apply else nullcontext(load())) as items:
+        for item in items:
+            if item.get("text_at"):
+                continue
+            since = None
+            for n, (at, by_id) in enumerate(texts):
+                if by_id.get(item["id"]) != item["text"]:
+                    break
+                since = texts[n + 1][0] if n + 1 < len(texts) else parse_time(item["created"])
+            item["text_at"] = (since or now()).isoformat()
+            print(f"{item['id']}\t{item['text_at']}")
+        if not args.apply:
+            print("dry run; --apply writes them", file=sys.stderr)
+
+
+def cmd_at(args):
+    """`when` is a commit or a git date ('2 hours ago', '2026-10-15 09:00')."""
+    as_commit = subprocess.run(["git", "-C", HERE, "rev-parse", "--verify", "--quiet", f"{args.when}^{{commit}}"],
+                               capture_output=True, text=True)
+    rev = as_commit.stdout.strip() or subprocess.run(
+        ["git", "-C", HERE, "rev-list", "-1", f"--before={args.when}", "HEAD"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    if not rev:
+        sys.exit(f"board: no commit before {args.when}")
+    text = subprocess.run(["git", "-C", HERE, "show", f"{rev}:items.jsonl"],
+                          capture_output=True, text=True, check=True).stdout
+    sys.stdout.write(render(loads_text(text)))
+
+
+def cmd_history(args):
+    log = subprocess.run(["git", "-C", HERE, "log", "--format=%H %cI", "--", "items.jsonl"],
+                         capture_output=True, text=True, check=True).stdout.split("\n")
+    previous = None
+    for entry in reversed([e for e in log if e]):
+        rev, when = entry.split(" ", 1)
+        text = subprocess.run(["git", "-C", HERE, "show", f"{rev}:items.jsonl"],
+                              capture_output=True, text=True, check=True).stdout
+        row = next((i for i in loads_text(text) if i["id"] == args.id), None)
+        if row != previous:
+            print(when, json.dumps(row, ensure_ascii=False) if row else "(absent)")
+            previous = row
+
+
+# No count cap on Needs you: every pick goes up at once; a cap made the coordinator drip them by hand. The list still
+# grew past 20, most of it already decided, so a move onto needs_user past this count warns and names the oldest to
+# re-check first; it never refuses. 0 turns the warning off.
+NEEDS_WARN = int(os.environ.get("BOARD_NEEDS_WARN", "15"))
+
+
+def needs_warning(items):
+    waiting = [i for i in items if i["state"] == "needs_user"]
+    if not NEEDS_WARN or len(waiting) <= NEEDS_WARN:
+        return None
+    oldest = sorted(waiting, key=lambda i: parse_time(i.get("text_at") or i["created"]))[:3]
+    names = "; ".join(f"{i['id']} {i.get('owner', '-')} {text_age_h(i):.0f} h" for i in oldest)
+    return (f"board: warning, Needs you now holds {len(waiting)}, over {NEEDS_WARN}; re-check the oldest first "
+            f"(board check <id>, then done/dropped if overtaken): {names}")
+
+
+# Longer lines make the Needs-you list hard to read. Detail goes in a linked file, not the line.
+NEEDS_MAX_CHARS = 100
+
+
+# Long active lines make the board slow to read. Lint only, no refusal: callers such as expect.sh file longer text
+# and would fail silently.
+ACTIVE_MAX_CHARS = 160
+
+
+def too_long_for_active(item):
+    if (item["state"] in ACTIVE or item["state"] == "info") and len(item["text"]) > ACTIVE_MAX_CHARS:
+        return f"{item['state']} text is {len(item['text'])} chars (max {ACTIVE_MAX_CHARS}); move detail to a file and link it"
+    return None
+
+
+def too_long_for_needs(item):
+    length = len(line_of(item))
+    if item["state"] in ("needs_user", "needs_ack") and length > NEEDS_MAX_CHARS:
+        return f"{item['id']}: Needs-you line is {length} chars (max {NEEDS_MAX_CHARS}); move detail to a file and link it"
+    return None
+
+
+CLOSED = {"done", "cleaned", "dropped"}
+_H = re.escape(HUMAN)
+USER_WAIT_WORDS = re.compile(rf"(?i)\bpick:|\bgo / later\b|\byou drop\b|\b{_H}'?s pick\b|\bback on Needs (?:you|{_H})\b"
+                             rf"|\b{_H} (?:Monday|Mon|reads|does it)\b|\bbrings it to {_H}\b")
+GATE = re.compile(r"(?i)\b(?:after|with|until|once)\s+(?:the\s+)?([AN]\d+)\b")
+
+
+def waits_on_user(item):
+    """Why an active item waits on the user outside Needs you, or None. promise-hook's "auto:" rows are exempt."""
+    if item["state"] not in ACTIVE or item.get("kind", "item") != "item" or item["text"].startswith("auto:"):
+        return None
+    # owner=<user> on executing/verifying is the user's own work in hand, not a wait.
+    if item["state"] in ("asked", "blocked") and HUMAN in (str(item.get("owner")), str(item.get("waiting_on"))):
+        return f"owner or waiting_on is {HUMAN}"
+    words = USER_WAIT_WORDS.search(" ".join(str(item.get(k) or "") for k in ("text", "next")))
+    return f"says '{words.group(0)}'" if words else None
+
+
+def closed_gate(item, closed):
+    """The closed item an active item still waits for ("after A12"), or None: the gate is gone, so it can start."""
+    if item["state"] not in ACTIVE or item.get("kind", "item") != "item" or item["text"].startswith("auto:"):
+        return None
+    text = " ".join(str(item.get(k) or "") for k in ("text", "next"))
+    return next((g.upper() for g in GATE.findall(text) if g.upper() in closed), None)
+
+
+def lint(items):
+    """Problems a sweep should raise; the section rules make state/section drift impossible, so this checks the rest."""
+    problems = []
+    seen = {}
+    for item in items:
+        for i in [item["id"], *item.get("aliases", [])]:
+            if i in seen:
+                problems.append(f"{i}: id used twice")
+            seen[i] = item
+        if item["state"] not in STATES:
+            problems.append(f"{item['id']}: unknown state {item['state']}")
+        checked = item.get("checked")
+        if checked and not isinstance(checked, dict):
+            problems.append(f"{item['id']}: checked is not a check; rewrite it with board check")
+        elif checked and not str(checked.get("evidence", "")).strip():
+            problems.append(f"{item['id']}: check without evidence")
+    for item in items:
+        if item["state"] in CLOSED or item.get("kind", "item") != "item" or str(item.get("text", "")).startswith("auto:"):
+            continue
+        if not item.get("owner"):
+            problems.append(f"{item['id']}: open item has no owner (set owner=<lane or person>)")
+        elif owner_problem(item["owner"]):
+            problems.append(f"{item['id']}: {owner_problem(item['owner'])}")
+    for item in items:
+        if item["state"] in WAITING and asks_user(item.get("text")):
+            problems.append(f"{item['id']}: text asks the user (sudo / your go / your call) but state is {item['state']}; "
+                            f"set state=needs_user with a pick, or reword it")
+    # An active item that waits on the user is an ask the user never sees. The count leads the output, since per-item
+    # pick lines mailed every 30 min once sat ignored for a day.
+    closed = {i: it["state"] for it in items for i in [it["id"], *it.get("aliases", [])] if it["state"] in CLOSED}
+    waits = [(item, waits_on_user(item)) for item in items]
+    waits = [(item, why) for item, why in waits if why]
+    gates = [(item, closed_gate(item, closed)) for item in items]
+    gates = [(item, gate) for item, gate in gates if gate and not waits_on_user(item)]
+    for item, why in waits:
+        problems.append(f"{item['id']}: waits on the user ({why}) but state is {item['state']}; "
+                        f"set state=needs_user with a pick, or reword it once the user has answered")
+    for item, gate in gates:
+        problems.append(f"{item['id']}: its gate {gate} is {closed[gate]}; start it, re-plan it, close it, or set needs_user if it is the user's call")
+    if gates:
+        problems.insert(0, f"{len(gates)} active items wait on a closed gate: {' '.join(i['id'] for i, _ in gates)}")
+    if waits:
+        problems.insert(0, f"{len(waits)} items wait on the user outside Needs you: {' '.join(i['id'] for i, _ in waits)}")
+    # One line, not one per item: the sweep mails lint every 30 min, and dozens of old lines would bury the rest.
+    long_active = [i["id"] for i in items if too_long_for_active(i)]
+    if long_active:
+        problems.append(f"{len(long_active)} active lines over {ACTIVE_MAX_CHARS} chars: {' '.join(long_active)}")
+    needs = [i for i in items if section_of(i) == "needs" and i["state"] != "needs_ack"]
+    untagged = [i["id"] for i in needs if not i.get("core")]
+    if untagged:
+        problems.append(f"{len(untagged)} Needs-you items name no core kind: {' '.join(untagged)}")
+    for item in needs:
+        if not label(item):
+            problems.append(f"{item['id']}: Needs-you item has no public A-id (give it one with aliases=A<n>)")
+        if not re.search(r"(?i)\b(my )?pick\b|\byes/no\b|'[^']+'", item["text"]):
+            problems.append(f"{item['id']}: Needs-you line has no pick (say 'pick: X' or the one-word reply the user can give)")
+        if too_long_for_needs(item):
+            problems.append(too_long_for_needs(item))
+    return problems
+
+
+def cmd_stale_needs(args):
+    """needs_user items nobody has read in a day, for the coordinator's daily batch re-read."""
+    for item in sorted(load(), key=sort_key):
+        if item["state"] == "needs_user" and not text_fresh(item):
+            print(f"{item['id']}\t{item.get('owner', '-')}\t{text_age_h(item):.0f}h\t{item['text']}")
+
+
+def cmd_lint(args):
+    problems = lint(load())
+    for p in problems:
+        print(p)
+    sys.exit(1 if problems else 0)
+
+
+ACTIVE = {"asked", "executing", "blocked", "verifying"}
+
+
+# A lane holding more than this many active items gets a warning, never a refusal. 0 turns the warning off.
+WIP_CAP = int(os.environ.get("BOARD_WIP_CAP", "25"))
+
+
+# A read or launch booked days ahead is not work in progress.
+WIP_HORIZON = dt.timedelta(hours=48)
+
+
+def in_wip(item, at):
+    if item["state"] not in ACTIVE or item.get("kind", "item") != "item":
+        return False
+    return not item.get("due") or parse_due(item["due"]) <= at + WIP_HORIZON
+
+
+def active_counts(items):
+    counts = {}
+    at = now()
+    for item in items:
+        if in_wip(item, at):
+            owner = item.get("owner", "-")
+            counts[owner] = counts.get(owner, 0) + 1
+    return counts
+
+
+def wip_warning(items, owner):
+    n = active_counts(items).get(owner, 0)
+    if WIP_CAP and n > WIP_CAP:
+        return (f"board: warning, {owner} now holds {n} active items, over the WIP cap of {WIP_CAP}: "
+                f"finish, hand off or park one before taking more")
+    return None
+
+
+def cmd_load(args):
+    """Active items per owner, busiest first: one lane once carried a dozen asks while three sat idle."""
+    for owner, n in sorted(active_counts(load()).items(), key=lambda kv: (-kv[1], kv[0])):
+        over = f"\tover cap {WIP_CAP}" if WIP_CAP and n > WIP_CAP else ""
+        print(f"{owner}\t{n}{over}")
+
+
+PROBE_TIMEOUT_S = 60
+GH = os.environ.get("BOARD_GH") or "gh"
+
+
+def probe_state(probe):
+    """One cheap fact per probe: a PR's state plus its finished check results. The probe is checked again here, since
+    the data file can be written without this CLI."""
+    out = subprocess.run([GH, "pr", "view", str(probe["number"]), f"--repo={probe['repo']}",
+                          "--json", "state,statusCheckRollup"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S)
+    if out.returncode != 0:
+        return None
+    pr = json.loads(out.stdout)
+    results = [(c.get("context") or c.get("name"), c.get("state") or c.get("conclusion") or c.get("status") or "")
+               for c in pr.get("statusCheckRollup") or []]
+    pending = sum(1 for _, r in results if r in ("PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", ""))
+    failing = sorted(n for n, r in results if r in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED"))
+    # Only what is worth a nudge (per-check changes once mailed about 11 times per PR): the PR state, the set of red
+    # checks, and whether everything has finished.
+    return f"{pr['state']} all_done={pending == 0} red={','.join(failing) or '-'}"
+
+
+def cmd_probe(args):
+    """Run every item's probe; print and remember the ones whose fact changed, so a merge nudges on the event."""
+    with locked_items() as items:
+        for item in items:
+            probe = item.get("probe")
+            if not probe or item["state"] in ("done", "cleaned", "dropped"):
+                continue
+            problem = probe_problem(probe)
+            if problem:
+                print(f"board: skipped the probe on {item['id']}: {problem}", file=sys.stderr)
+                continue
+            try:
+                now_state = probe_state(probe)
+            except (subprocess.TimeoutExpired, ValueError, KeyError) as e:
+                print(f"board: the probe on {item['id']} failed: {type(e).__name__}", file=sys.stderr)
+                continue
+            if now_state is None or now_state == item.get("probe_seen"):
+                continue
+            if item.get("probe_seen") is not None:
+                print(f"{item['id']}\t{probe['repo']}#{probe['number']}: {now_state[:160]}\t{item['text'][:70]}")
+            item["probe_seen"] = now_state
+
+
+def cmd_changed(args):
+    """Ids that differ from the last commit, for commit messages."""
+    shown = subprocess.run(["git", "-C", HERE, "show", "HEAD:items.jsonl"], capture_output=True, text=True)
+    before = {i["id"]: i for i in loads_text(shown.stdout)} if shown.returncode == 0 else {}
+    after = {i["id"]: i for i in load()}
+    changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    print(" ".join(changed) if len(changed) <= 8 else f"{len(changed)} items")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="board")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("new", help="add an item, prints its id")
+    p.add_argument("text")
+    p.add_argument("--state", default="executing", choices=STATES)
+    p.add_argument("--owner")
+    p.add_argument("--today", action="store_true")
+    p.add_argument("--asked-by")
+    p.add_argument("--core", choices=CORE_KINDS, help="which core-set kind a needs_user item is")
+    p.add_argument("--internal", action="store_true", help="N-id, not shown in the view")
+    p.add_argument("--by", default=BY)
+    p.add_argument("--due", help="ISO time; default is 1 working day at 10:00 (blocked 2, info 7)")
+    p.add_argument("--waiting-on", help="what a blocked item waits on: a lane, a person or an item id")
+    p.add_argument("--not-dup", help='"<id> <why>": a needs_user pick that looks like an earlier pick but is new')
+    p.add_argument("--dry-run", action="store_true", help="run every check, write nothing")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("set", help="set fields: board set A12 state=done evidence='...' (empty value removes); "
+                                   "evidence= is written as the check, and a close needs evidence= or note=")
+    p.add_argument("id")
+    p.add_argument("pairs", nargs="+")
+    p.add_argument("--retitle", action="store_true", help="text= may replace the title (default: keep half its words)")
+    p.add_argument("--by", default=BY, help="who the evidence= or close check is by")
+    p.add_argument("--dry-run", action="store_true", help="run every check, write nothing")
+    p.set_defaults(func=cmd_set)
+
+    p = sub.add_parser("check", help="confirm an item is still true, with evidence")
+    p.add_argument("id")
+    p.add_argument("--evidence", required=True)
+    p.add_argument("--by", default=BY)
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("ack", help="the user has read these answers: board ack A20 A21, or board ack all-acks")
+    p.add_argument("ids", nargs="+")
+    p.set_defaults(func=cmd_ack)
+
+    p = sub.add_parser("render", help="print the markdown view, or write it with --out")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_render)
+
+    p = sub.add_parser("due", help="items whose check is stale, stalest first")
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--demote", default="", help="space-separated ids shown in the previous digest; they go last")
+    p.add_argument("--open-only", action="store_true", help="skip done, cleaned and dropped items (the sweep digest)")
+    p.set_defaults(func=cmd_due)
+    p = sub.add_parser("overdue", help="open items past their due not yet told: id, owner, due, text")
+    p.add_argument("--mark", nargs="*", metavar="ID", help="record them as told, or only these ids (the sweep, after each send)")
+    p.add_argument("--count", action="store_true", help="print: items owners [oldest id due], told or not")
+    p.set_defaults(func=cmd_overdue)
+    p = sub.add_parser("backfill-due", help="give open items with no due a slot over the next working days")
+    p.add_argument("--working-days", type=int, default=3)
+    p.add_argument("--apply", action="store_true", help="write; without it, print the plan only")
+    p.set_defaults(func=cmd_backfill_due)
+
+    p = sub.add_parser("at", help="render the board as it was at a time (git date, e.g. '2 hours ago')")
+    p.add_argument("when")
+    p.set_defaults(func=cmd_at)
+
+    p = sub.add_parser("history", help="every version of one item")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser("lint", help="problems the sweep raises; exit 1 if any")
+    p.set_defaults(func=cmd_lint)
+
+    p = sub.add_parser("probe", help="run item probes; print items whose probed fact changed")
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("load", help="active items per owner, busiest first")
+    p.set_defaults(func=cmd_load)
+
+    p = sub.add_parser("backfill-text-at", help="text_at for old items, from git snapshots")
+    p.add_argument("--apply", action="store_true", help="write; without it, print the plan only")
+    p.set_defaults(func=cmd_backfill_text_at)
+
+    p = sub.add_parser("stale-needs", help="needs_user items whose text nobody read in 24 h (the daily batch re-read)")
+    p.set_defaults(func=cmd_stale_needs)
+
+    p = sub.add_parser("changed", help="ids changed since the last commit")
+    p.set_defaults(func=cmd_changed)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
