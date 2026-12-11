@@ -103,7 +103,9 @@ far=$(workday 5)
 EXPECT_FILE=$t/due.tsv bash "$script" add build "$far 10:00" "read the WIP metric" >/dev/null 2>"$t/err"
 bid=$(awk -F'\t' '$1=="E1"{print $7}' "$t/due.tsv")
 ok "a deadline over 48 h out gives the item that due" '[ "$(field "$bid" due | cut --characters=6-16)" = "${far}T10:00" ]'
-EXPECT_FILE=$t/due2.tsv bash "$script" add build "$D" "a near task" >/dev/null 2>"$t/err"
+# tomorrow, marked as worked: on a Friday the next working day is more than 48 h out
+mkdir "$t/weekend"; touch "$t/weekend/weekend-ok-$(date --date="+1 day" +%F)"
+EXPECT_WEEKEND_OK_DIR=$t/weekend EXPECT_FILE=$t/due2.tsv bash "$script" add build "$(date --date="+1 day" +%m-%d) 23:59" "a near task" >/dev/null 2>"$t/err"
 bid2=$(awk -F'\t' '$1=="E1"{print $7}' "$t/due2.tsv")
 ok "a deadline within 48 h passes no due (the board's default stands)" '[ -z "$(field "$bid2" due)" ]'
 bash "$script" add build "$nwd 23:58" x >/dev/null 2>&1

@@ -64,7 +64,8 @@ def full(owner, n=25):
 
 def test_new_over_the_cap_warns_and_still_files():
     tmp = board(*full("alpha"))
-    r = run(tmp, "new", "--state", "asked", "--owner", "alpha", TEXT)
+    # a Tuesday: on a Friday the default due is Monday, past the 48 h horizon, so the new item would not count
+    r = run(tmp, "new", "--state", "asked", "--owner", "alpha", TEXT, at="2026-12-01T09:00:00+07:00")
     assert "WIP cap" in r.stderr and len(stored_items(tmp)) == 26, r
 
 
