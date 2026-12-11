@@ -286,7 +286,7 @@ arbitrary code execution on the host, as the host user. It never shipped.
 
 So `meta.wake` stores only two FACTS, never an instruction:
 
-    "wake": {"tmux_socket": "/tmp/tmux-1002/default", "pane": "%7"}
+    "wake": {"tmux_socket": "/tmp/tmux-1000/default", "pane": "%7"}
 
 and the monitor builds the argv itself, execs `tmux` directly with no shell, and
 composes the typed message itself rather than storing it. It re-validates both fields
@@ -336,8 +336,8 @@ first, and a refusal says how to fix the message. Each rule exists because writi
 - The sender must be the lane itself, or a name in `$CLAUDE_BUS_ROOT/senders.allow`.
 - With `CLAUDE_BUS_SHARED_DIRS` set (colon-separated), a path under those dirs must exist. `PATH-OK` in the message
   passes a file that will be written later.
-- With a `route.conf` in the bus root, a message to one peer that uses another peer's words is refused. `ROUTE-OK`
-  passes it. Each line is tab-separated: wrong peer, right peer, words as a regex such as `deploy|release`.
+- With a `route.conf` in the bus root, a `send`, `send-path` or `dispatch` to one peer that uses another
+  peer's words is refused. `ROUTE-OK` passes it. Each line is tab-separated: wrong peer, right peer, words as a regex such as `deploy|release`.
 
 `send --fyi` marks news that needs no action now. `bus-watch.sh` does not wake the receiver for it, the stale check
 does not count it, and it is read with the next real message. `bus-watch.sh` logs each wake to

@@ -180,7 +180,7 @@ in_dirs() {
   local d dirs
   IFS=: read -r -a dirs <<<"$2"
   for d in "${dirs[@]}"; do
-    d="${d%/}"
+    d="${d/#\~/$HOME}"; d="${d%/}"
     [ -n "$d" ] || continue
     case "$1" in "$d"|"$d"/*) return 0 ;; esac
   done
@@ -196,15 +196,16 @@ check_paths() {
   grep --quiet --word-regexp --fixed-strings -- PATH-OK <<<"$2" && return 0
   local p full
   while IFS= read -r p; do
+    # the sentence around the path goes first (punctuation, markdown bold), then a line number (:12, :12-20, #L12)
+    p="$(sed --regexp-extended 's/[.,:;!?]+$//; s/\*\*$//; s/[.,:;!?]+$//; s/(:[0-9]+(-[0-9]+)?|#L[0-9L-]+)+$//' <<<"$p")"
     case "$p" in *'<'* | *'*'* | *'?'* | *'{'* | *'$'*) continue ;; esac
-    p="$(sed --regexp-extended 's/(:[0-9]+)+$//; s/[.,:;!]+$//' <<<"$p")"
     full="${p/#\~/$HOME}"
     in_dirs "$full" "$SHARED_DIRS" || continue
     [ -e "$full" ] && continue
     printf 'refused: %s does not exist. Write the file first and check the Write landed, then send; a file you will\nwrite later gets PATH-OK in the message.\n' "$p" >&2
     exit 4
   done < <(grep --only-matching --perl-regexp -- \
-    "(?<![\w.~/-])~?/[^\s'\"\`,;()\[\]>]+" <<<"$2" || true)
+    "(?<![\w.~/-])~?/[^\s'\"\`,;()\[\]>|]+" <<<"$2" || true)
 }
 
 # check_route <peer> <from> <body> -- inside a lane, a message to <peer> that uses another peer's words (route.conf) is
@@ -213,11 +214,20 @@ check_paths() {
 check_route() {
   [ -r "$ROUTE_CONF" ] && [ -n "${DBOX_LANE:-}" ] && [ "$2" = "$DBOX_LANE" ] || return 0
   grep --quiet --ignore-case --word-regexp --fixed-strings -- ROUTE-OK <<<"$3" && return 0
-  local wrong right words
+  local wrong right words rc
   while IFS=$'\t' read -r wrong right words || [ -n "$wrong" ]; do
-    [ "$wrong" = "$1" ] && [ -n "$words" ] || continue
+    words="${words%$'\r'}"
+    case "$wrong" in '' | '#'*) continue ;; esac
+    # An empty word would match every message, and a line with spaces for tabs has no words: say so, never skip silently.
+    case "|$words|" in *'||'*)
+      printf 'claude-bus: route.conf rule skipped, want <wrong>TAB<right>TAB<word|word>: %s\n' "$wrong $right $words" >&2
+      continue ;;
+    esac
+    [ "$wrong" = "$1" ] || continue
     # a start-of-word match only, so "deploy" also catches "deployment" and DEPLOY_DIR
-    grep --quiet --ignore-case --extended-regexp -- "(^|[^[:alnum:]])($words)" <<<"$3" || continue
+    rc=0; grep --quiet --ignore-case --extended-regexp -- "(^|[^[:alnum:]])($words)" <<<"$3" 2>/dev/null || rc=$?
+    [ "$rc" -le 1 ] || printf 'claude-bus: route.conf rule skipped, bad regex: %s\n' "$words" >&2
+    [ "$rc" -eq 0 ] || continue
     printf 'refused: this reads like work for %s (%s). Send it there; if it really is for %s, add ROUTE-OK.\n' \
       "$right" "$words" "$1" >&2
     exit 3
@@ -676,7 +686,8 @@ cmd_send() {
   local id; id="$(gen_id)"
   publish "$peer" "$from" "$kind" "$id" "$SEND_REF" "$body"
   printf 'sent %s -> %s\n' "$id" "$peer"
-  tip "peer reads + auto-acks via 'claude-bus drain $peer'; their ack lands in '$from'"
+  if [ "$kind" = fyi ]; then tip "$peer is not woken and sends no ack; it reads this with its next real message"
+  else tip "peer reads + auto-acks via 'claude-bus drain $peer'; their ack lands in '$from'"; fi
 }
 
 # in_private_dir <abs>: true when <abs> is in (or is) a dir of CLAUDE_BUS_PRIVATE_DIRS (colon-separated, default /tmp).
@@ -890,6 +901,7 @@ classify() {
 cmd_dispatch() {
   local peer="${1:?usage: claude-bus dispatch <peer> <from> <msg...>}"; shift
   local from="${1:?usage: claude-bus dispatch <peer> <from> <msg...>}"; shift
+  no_late_flag "$peer" "$from"
   valid_name "$peer"; valid_name "$from"; check_sender dispatch "$from" "$peer"
   local body="$*"; check_size "$body"; check_labels "$from" "$body"; check_clock "$from" "$body"; check_paths "$from" "$body"; check_route "$peer" "$from" "$body"; body="$(fill_now "$body")"
   local id; id="$(gen_id)"

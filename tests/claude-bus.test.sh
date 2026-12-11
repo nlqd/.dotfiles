@@ -373,32 +373,32 @@ fi
 #############################################################################
 # S2-11: delegate (transparent inbox interception)
 #############################################################################
-BUS init CUO >/dev/null; BUS init SEC >/dev/null; BUS init WKR >/dev/null
-BUS delegate CUO SEC >/dev/null
-BUS send CUO WKR "report" >/dev/null       # worker addresses CUO, unchanged
-eq "delegated: nothing in CUO inbox"    "0" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/CUO")"
+BUS init COORD >/dev/null; BUS init SEC >/dev/null; BUS init WKR >/dev/null
+BUS delegate COORD SEC >/dev/null
+BUS send COORD WKR "report" >/dev/null       # worker addresses COORD, unchanged
+eq "delegated: nothing in COORD inbox"    "0" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/COORD")"
 eq "delegated: lands in SEC inbox"      "1" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/SEC")"
-eq "delegated: envelope 'to' stays CUO" "CUO" "$(jq -r .to "$(ls "$CLAUDE_BUS_ROOT"/inbox/SEC/*.msg | head -1)")"
+eq "delegated: envelope 'to' stays COORD" "COORD" "$(jq -r .to "$(ls "$CLAUDE_BUS_ROOT"/inbox/SEC/*.msg | head -1)")"
 # a second, independent delegation coexists (nothing hardcoded)
-BUS init CUO2 >/dev/null; BUS init SEC2 >/dev/null
-BUS delegate CUO2 SEC2 >/dev/null
-BUS send CUO2 WKR "hi" >/dev/null
+BUS init COORD2 >/dev/null; BUS init SEC2 >/dev/null
+BUS delegate COORD2 SEC2 >/dev/null
+BUS send COORD2 WKR "hi" >/dev/null
 eq "second delegation independent" "1" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/SEC2")"
 eq "first delegation unaffected"   "1" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/SEC")"
 # undelegate restores direct delivery
-BUS undelegate CUO >/dev/null
-BUS send CUO WKR "again" >/dev/null
-eq "undelegated: back to CUO inbox" "1" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/CUO")"
+BUS undelegate COORD >/dev/null
+BUS send COORD WKR "again" >/dev/null
+eq "undelegated: back to COORD inbox" "1" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/COORD")"
 # delegation must preserve the expectation lifecycle (drain resolves against 'to')
-BUS init CUOD >/dev/null; BUS init SECD >/dev/null; BUS init WD >/dev/null
-BUS delegate CUOD SECD >/dev/null
-tid=$(BUS dispatch WD CUOD "task" 2>/dev/null)   # CUOD dispatches to worker WD
-BUS drain WD >/dev/null                          # WD receives + auto-acks (ack to CUOD -> SECD)
-BUS drain SECD >/dev/null                        # SECD drains the ack, resolves pending/CUOD
-eq "delegated ack resolves orchestrator expectation" "acked" "$(jq -r .state "$CLAUDE_BUS_ROOT/pending/CUOD/$tid.json")"
-BUS reply CUOD WD "$tid" done "finished" >/dev/null   # done to CUOD -> SECD
+BUS init COORDD >/dev/null; BUS init SECD >/dev/null; BUS init WD >/dev/null
+BUS delegate COORDD SECD >/dev/null
+tid=$(BUS dispatch WD COORDD "task" 2>/dev/null)   # COORDD dispatches to worker WD
+BUS drain WD >/dev/null                          # WD receives + auto-acks (ack to COORDD -> SECD)
+BUS drain SECD >/dev/null                        # SECD drains the ack, resolves pending/COORDD
+eq "delegated ack resolves orchestrator expectation" "acked" "$(jq -r .state "$CLAUDE_BUS_ROOT/pending/COORDD/$tid.json")"
+BUS reply COORDD WD "$tid" done "finished" >/dev/null   # done to COORDD -> SECD
 BUS drain SECD >/dev/null
-eq "delegated done closes orchestrator expectation" "1" "$([ -f "$CLAUDE_BUS_ROOT/pending/CUOD/$tid.json" ]; echo $?)"
+eq "delegated done closes orchestrator expectation" "1" "$([ -f "$CLAUDE_BUS_ROOT/pending/COORDD/$tid.json" ]; echo $?)"
 
 #############################################################################
 # S2-12: forward (verbatim relay with provenance + note)
@@ -498,9 +498,9 @@ rc "monitor stays alive while a watch is open" 124 $?
 # S2-15: self-ack under delegation warns but still delivers (the footgun)
 #############################################################################
 BUS init SECX >/dev/null
-BUS delegate CUOX SECX >/dev/null                 # mail to CUOX lands in SECX
-BUS send SECX CUOX "please" >/dev/null            # a msg in SECX's inbox from CUOX
-selfout="$(BUS drain SECX 2>&1 >/dev/null)"       # auto-ack to CUOX loops back to SECX
+BUS delegate COORDX SECX >/dev/null                 # mail to COORDX lands in SECX
+BUS send SECX COORDX "please" >/dev/null            # a msg in SECX's inbox from COORDX
+selfout="$(BUS drain SECX 2>&1 >/dev/null)"       # auto-ack to COORDX loops back to SECX
 has "self-ack warns about the loop" "$selfout" "loops back"
 eq  "self-ack is still delivered"   "1" "$(nmsg "$CLAUDE_BUS_ROOT/inbox/SECX")"
 # a normal sender (not delegating to the drainer) does not warn
@@ -728,7 +728,7 @@ eq "write_meta leaves no stale tmp"    "0" "$(find "$CLAUDE_BUS_ROOT/meta" -name
 # S2-23: role-gated death alarm. --supervisor watches are erroring-only by default
 # (role=ephemeral): a clean worker death is silent and GC'd (no churn), while
 # erroring/stale still alarm. The death-alarm is opt-in via role=supervisor, which
-# is also `watch`'s default (the mgr<-sec/onc case).
+# is also `watch`'s default (a coordinator watching its secretary).
 #############################################################################
 # register --supervisor tags the auto-watch ephemeral
 BUS init SP >/dev/null

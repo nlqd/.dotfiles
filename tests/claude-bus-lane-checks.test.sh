@@ -30,6 +30,13 @@ export CLAUDE_BUS_SHARED_DIRS=$t/other:$shared
 check "a missing file in a shared dir is refused" 4 "$(send_rc lead build "see $shared/missing.md")"
 check "the same path written with ~ is refused" 4 "$(send_rc lead build "see ~/shared/missing.md.")"
 check "an existing file sends, with a line number" 0 "$(send_rc lead build "see ~/shared/report.md:12, then reply")"
+check "a line number before a full stop is not part of the path" 0 "$(send_rc lead build "see ~/shared/report.md:12.")"
+check "nor is a line range" 0 "$(send_rc lead build "see ~/shared/report.md:10-20: typo")"
+check "a missing file in a question is refused" 4 "$(send_rc lead build "did you read ~/shared/missing.md?")"
+check "a missing file in bold is refused" 4 "$(send_rc lead build "read **~/shared/missing.md**.")"
+check "a glob sends" 0 "$(send_rc lead build "see $shared/logs-*")"
+check "a shared dir written with a literal ~ is checked" 4 \
+  "$(CLAUDE_BUS_SHARED_DIRS='~/shared' send_rc lead build "see $shared/missing.md")"
 check "a missing file elsewhere sends" 0 "$(send_rc lead build "see /nowhere/missing.md")"
 check "a dir that only shares the prefix is not checked" 0 "$(send_rc lead build "see ${shared}-old/missing.md")"
 check "a template path sends" 0 "$(send_rc lead build "write to $shared/<lane>/notes.md")"
@@ -43,6 +50,15 @@ check "a last line with no newline counts" 3 "$(send_rc lead build "the pager fi
 check "other work for that peer sends" 0 "$(send_rc web build "fix the button")"
 check "the right peer gets it" 0 "$(send_rc ops build "restart the deployment")"
 check "ROUTE-OK passes it" 0 "$(send_rc web build "ROUTE-OK restart the deployment")"
+
+printf 'web\tops\tdeploy\r\n' > "$CLAUDE_BUS_ROOT/route.conf"
+check "a route.conf with Windows line ends still works" 3 "$(send_rc web build "restart the deployment")"
+for bad in 'web\tops\tdeploy(' 'web\tops\tdeploy|' 'web ops deploy'; do
+  printf "$bad\n" > "$CLAUDE_BUS_ROOT/route.conf"
+  check "a broken rule lets the message through ($bad)" 0 "$(send_rc web build "restart the deployment")"
+  check "and says it was skipped" 1 "$(grep --count 'rule skipped' "$t/err")"
+done
+rm "$CLAUDE_BUS_ROOT/route.conf"
 
 check "a lane cannot send as another name" 9 "$(send_rc lead web "hello")"
 echo expect > "$CLAUDE_BUS_ROOT/senders.allow"

@@ -32,6 +32,8 @@ check "send-path --fyi publishes kind fyi with the path" "fyi [path] $t/digest.t
 clear_inbox; bus send lead --fyi build "x" >/dev/null
 check "--fyi where a name goes is refused" "7" "$?"
 check "and nothing is published" "" "$(kinds)"
+bus dispatch --fyi lead build "x" >/dev/null
+check "dispatch has no --fyi and refuses it" "7" "$?"
 
 bus send --fyi lead build "noted" >/dev/null
 check "the watch stays silent on fyi mail" "" "$(run_watch)"
